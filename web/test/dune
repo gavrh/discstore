@@ -10,3 +10,16 @@
    DISCSTORE_MASTER_KEY
    00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
    (run %{dep:test_web.exe}))))
+
+(executable
+ (name test_streaming)
+ (libraries discstore discstore_web cohttp-eio http eio eio_main unix yojson))
+
+(rule
+ (alias runtest)
+ (deps test_streaming.exe)
+ (action
+  (setenv
+   DISCSTORE_MASTER_KEY
+   00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+   (run %{dep:test_streaming.exe}))))

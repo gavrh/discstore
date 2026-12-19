@@ -1,5 +1,6 @@
 open Discstore
 open Accounts
+open Web_response
 
 type t = {
   config : Config.t;
@@ -9,11 +10,7 @@ type t = {
   upload_lock : Eio.Mutex.t;
 }
 
-type reply = {
-  status : Http.Status.t;
-  headers : (string * string) list;
-  body : string;
-}
+type reply = Web_response.reply
 
 let rec mkdir_p path =
   if path = "" || path = "." || path = "/" then ()
@@ -54,16 +51,14 @@ let json_reply ?(status = `OK) ?(headers = []) json =
     status;
     headers = ("Content-Type", "application/json") :: headers;
     body = Yojson.Basic.to_string json;
+    stream = None;
   }
 
 let error_reply ?(status = `Bad_request) ?(headers = []) message =
   json_reply ~status ~headers (`Assoc [ ("error", `String message) ])
 
 let empty_reply ?(status = `No_content) ?(headers = []) () =
-  { status; headers; body = "" }
-
-let text_reply ?(status = `OK) ?(headers = []) ~content_type body =
-  { status; headers = ("Content-Type", content_type) :: headers; body }
+  { status; headers; body = ""; stream = None }
 
 let starts_with ~prefix s =
   String.length s >= String.length prefix
@@ -410,16 +405,6 @@ let require_admin t headers =
 let can_access principal (obj : Catalog.object_info) =
   principal.user.role = "admin" || obj.owner = principal.user.id
 
-let safe_filename name =
-  let buffer = Buffer.create (String.length name) in
-  String.iter
-    (fun c ->
-      let code = Char.code c in
-      if code >= 32 && c <> '"' && c <> '\\' then Buffer.add_char buffer c)
-    name;
-  let value = Buffer.contents buffer in
-  if value = "" then "download" else value
-
 let upload_path t id = Filename.concat t.upload_dir (id ^ ".part")
 
 let remove_upload_file t id =
@@ -553,25 +538,8 @@ let get_object_metadata t principal id =
         json_reply (`Assoc fields)
       with exn -> store_error_reply exn)
 
-let download_object t principal id =
-  match Catalog.get_object (catalog t) id with
-  | None -> error_reply ~status:`Not_found "object not found"
-  | Some obj when not (can_access principal obj) ->
-      error_reply ~status:`Forbidden "forbidden"
-  | Some obj -> (
-      try
-        let data = Backend.get t.backend id in
-        text_reply ~status:`OK
-          ~headers:
-            [
-              ("Content-Disposition", "attachment; filename=\"" ^ safe_filename obj.name ^ "\"");
-              ("X-Content-Type-Options", "nosniff");
-            ]
-          ~content_type:"application/octet-stream" data
-      with
-      | Store.Error msg when starts_with ~prefix:"object not found" msg ->
-          error_reply ~status:`Not_found "object not found"
-      | exn -> store_error_reply exn)
+let download_object t principal request id =
+  Content.download t.backend principal request id
 
 let delete_object t principal id =
   match Catalog.get_object (catalog t) id with
@@ -891,8 +859,24 @@ let dispatch t request body =
   let headers = Http.Request.headers request in
   match (meth, segments) with
   | `GET, [ "status" ] -> json_reply (`Assoc [ ("status", `String "ok") ])
-  | `POST, [ "login" ] -> login t request body
-  | `POST, [ "logout" ] -> logout t request
+  | `POST, [ "login" ] ->
+      let content_type =
+        Option.value ~default:"" (Http.Header.get headers "content-type")
+      in
+      if
+        starts_with ~prefix:"application/x-www-form-urlencoded"
+          (String.lowercase_ascii (String.trim content_type))
+      then Ui.login_form ~config:t.config ~backend:t.backend request body
+      else login t request body
+  | `POST, [ "logout" ] ->
+      let content_type =
+        Option.value ~default:"" (Http.Header.get headers "content-type")
+      in
+      if
+        starts_with ~prefix:"application/x-www-form-urlencoded"
+          (String.lowercase_ascii (String.trim content_type))
+      then Ui.logout_form ~config:t.config ~backend:t.backend request
+      else logout t request
   | `POST, [ "objects" ] -> (
       match require_auth t headers with
       | Error reply -> reply
@@ -914,10 +898,10 @@ let dispatch t request body =
       match require_auth t headers with
       | Error reply -> reply
       | Ok principal -> delete_object t principal id)
-  | `GET, [ "objects"; id; "content" ] -> (
+  | (`GET | `HEAD), [ "objects"; id; "content" ] -> (
       match require_auth t headers with
       | Error reply -> reply
-      | Ok principal -> download_object t principal id)
+      | Ok principal -> download_object t principal request id)
   | `POST, [ "upload-sessions" ] -> (
       match require_auth t headers with
       | Error reply -> reply
@@ -970,6 +954,11 @@ let dispatch t request body =
       match require_admin t headers with
       | Error reply -> reply
       | Ok principal -> admin_usage t principal)
+  | `GET, ([] | [ _ ]) -> Ui.handle ~config:t.config ~backend:t.backend request body
+  | (`GET | `HEAD), [ _; "content" ] ->
+      Ui.handle ~config:t.config ~backend:t.backend request body
+  | `POST, ([ "upload" ] | [ _; "delete" ]) ->
+      Ui.handle ~config:t.config ~backend:t.backend request body
   | _ -> error_reply ~status:`Not_found "not found"
 
 let handle t request body =
@@ -988,10 +977,17 @@ let make_server t =
     Printf.eprintf "%s %s -> %d (%.1fms)\n%!"
       (Http.Method.to_string (Http.Request.meth request))
       path (Http.Status.to_int reply.status) elapsed_ms;
-    Cohttp_eio.Server.respond_string
-      ~status:reply.status
-      ~headers:(Http.Header.of_list reply.headers)
-      ~body:reply.body ()
+    match reply.stream with
+    | Some source ->
+        Cohttp_eio.Server.respond
+          ~status:reply.status
+          ~headers:(Http.Header.of_list reply.headers)
+          ~body:source ()
+    | None ->
+        Cohttp_eio.Server.respond_string
+          ~status:reply.status
+          ~headers:(Http.Header.of_list reply.headers)
+          ~body:reply.body ()
   in
   Cohttp_eio.Server.make ~callback ()
 
