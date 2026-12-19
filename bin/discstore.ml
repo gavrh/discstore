@@ -42,6 +42,26 @@ let parse_options options args =
 let option opts name default =
   match List.assoc_opt name opts with Some value -> value | None -> default
 
+let int_option opts name =
+  match List.assoc_opt name opts with
+  | None -> None
+  | Some s -> (
+      match int_of_string_opt s with
+      | Some n -> Some n
+      | None ->
+          prerr_endline ("error: invalid " ^ name ^ " value: " ^ s);
+          exit 2)
+
+let float_option opts name =
+  match List.assoc_opt name opts with
+  | None -> None
+  | Some s -> (
+      match float_of_string_opt s with
+      | Some f -> Some f
+      | None ->
+          prerr_endline ("error: invalid " ^ name ^ " value: " ^ s);
+          exit 2)
+
 let read_file path =
   let ic = open_in_bin path in
   Fun.protect
@@ -170,11 +190,7 @@ let cmd_volume store args =
       let id = match positional with [ id ] -> Some id | _ -> None in
       let guild_id = option opts "--guild" "" in
       let channel_id = option opts "--channel" "" in
-      let max_file_bytes =
-        match List.assoc_opt "--max-file-bytes" opts with
-        | None -> None
-        | Some s -> Some (int_of_string s)
-      in
+      let max_file_bytes = int_option opts "--max-file-bytes" in
       let volume =
         Store.Local.volume_add store ?id ~guild_id ~channel_id ?max_file_bytes
           ()
@@ -214,16 +230,8 @@ let cmd_scrub store args =
 let cmd_gc store args =
   match parse_options [ "--grace"; "--now" ] args with
   | opts, [] ->
-      let grace =
-        match List.assoc_opt "--grace" opts with
-        | None -> None
-        | Some s -> Some (float_of_string s)
-      in
-      let now =
-        match List.assoc_opt "--now" opts with
-        | None -> None
-        | Some s -> Some (float_of_string s)
-      in
+      let grace = float_option opts "--grace" in
+      let now = float_option opts "--now" in
       let report = Store.Local.gc ?now ?grace store in
       Printf.printf
         "gc: removed %d chunks, %d locations, %d intents, %d blobs, %d packs\n"
