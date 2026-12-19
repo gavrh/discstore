@@ -554,6 +554,99 @@ let test_scrub_corruption () =
       check "fsck detects corruption" (not fsck.ok)
         "corruption not detected by fsck")
 
+let test_restore_and_usage () =
+  with_store "usage" (fun _dir _config store ->
+      let volume () = List.hd (Store.Local.volumes store) in
+      check "initial volume usage zero"
+        ((volume ()).used_bytes = 0)
+        "used bytes not zero";
+      let standalone_data = pseudo_random_bytes 2_000_000 in
+      let standalone_obj =
+        Store.Local.put store ~name:"standalone" standalone_data
+      in
+      check "standalone usage grows"
+        ((volume ()).used_bytes > 0)
+        "used bytes did not grow";
+      let chunk_id =
+        List.hd
+          (Catalog.object_chunk_ids
+             (Store.Local.catalog store)
+             standalone_obj.id)
+      in
+      let loc =
+        List.hd (Catalog.get_locations (Store.Local.catalog store) chunk_id)
+      in
+      check "standalone not packed" (loc.pack_id = None) "expected standalone";
+      Catalog.mark_location_missing
+        (Store.Local.catalog store)
+        ~chunk_id ~volume_id:loc.volume_id ~replica_index:loc.replica_index;
+      let restored_obj =
+        Store.Local.put store ~name:"standalone-again" standalone_data
+      in
+      check "standalone restore keeps one copy accounted"
+        ((volume ()).used_bytes = loc.frame_length)
+        "standalone usage double counted";
+      check_equal "standalone restore readable"
+        (Store.Local.get store restored_obj.id)
+        standalone_data;
+      Store.Local.remove store standalone_obj.id;
+      Store.Local.remove store restored_obj.id;
+      ignore (Store.Local.gc ~grace:0.0 store);
+      check "standalone gc resets usage"
+        ((volume ()).used_bytes = 0)
+        "used bytes not reset";
+      let packed_data = "small packed content" in
+      let packed_obj = Store.Local.put store ~name:"packed" packed_data in
+      let packed_chunk =
+        List.hd
+          (Catalog.object_chunk_ids (Store.Local.catalog store) packed_obj.id)
+      in
+      let packed_loc =
+        List.hd (Catalog.get_locations (Store.Local.catalog store) packed_chunk)
+      in
+      check "packed location present"
+        (packed_loc.pack_id <> None)
+        "expected packed location";
+      let old_pack = Option.get packed_loc.pack_id in
+      Catalog.mark_location_missing
+        (Store.Local.catalog store)
+        ~chunk_id:packed_chunk ~volume_id:packed_loc.volume_id
+        ~replica_index:packed_loc.replica_index;
+      let packed_restored =
+        Store.Local.put store ~name:"packed-again" packed_data
+      in
+      let packs = Catalog.list_packs (Store.Local.catalog store) in
+      check "old pack removed on restore"
+        (List.length packs = 1)
+        "stale pack remained";
+      check "old pack id gone"
+        (List.for_all (fun (p : Catalog.pack) -> p.id <> old_pack) packs)
+        "old pack id still present";
+      check "one pack member after restore"
+        (List.length (Catalog.list_pack_members (Store.Local.catalog store)) = 1)
+        "stale pack member remained";
+      check_equal "packed restore readable"
+        (Store.Local.get store packed_restored.id)
+        packed_data;
+      check "restore fsck clean" (Store.Local.fsck store).ok
+        (String.concat "; " (Store.Local.fsck store).errors);
+      ignore (Store.Local.gc ~grace:0.0 store);
+      let packs_after = Catalog.list_packs (Store.Local.catalog store) in
+      check "pack usage matches blob size"
+        ((volume ()).used_bytes
+        = List.fold_left
+            (fun n (p : Catalog.pack) -> n + p.blob_size)
+            0 packs_after)
+        "pack usage mismatch";
+      Store.Local.remove store packed_obj.id;
+      Store.Local.remove store packed_restored.id;
+      ignore (Store.Local.gc ~grace:0.0 store);
+      check "packed gc resets usage"
+        ((volume ()).used_bytes = 0)
+        "packed usage not reset";
+      let fsck = Store.Local.fsck store in
+      check "restore/gc fsck clean" fsck.ok (String.concat "; " fsck.errors))
+
 let shell_quote s = Filename.quote s
 
 let run_cli cli config_path args =
@@ -604,6 +697,16 @@ let test_cli () =
       let fail_out (code, out, err) =
         fail "cli" (Printf.sprintf "exit=%d stdout=%s stderr=%s" code out err)
       in
+      let code, out, err =
+        run_cli cli config_path [ "volume"; "add"; "--max-file-bytes"; "abc" ]
+      in
+      check "cli rejects invalid max-file-bytes"
+        (code = 2 && String.contains err 'i' && not (String.contains err 'F'))
+        ("exit=" ^ string_of_int code ^ " stderr=" ^ err);
+      let code, out, err = run_cli cli config_path [ "gc"; "--grace"; "abc" ] in
+      check "cli rejects invalid grace"
+        (code = 2 && String.contains err 'i' && not (String.contains err 'F'))
+        ("exit=" ^ string_of_int code ^ " stderr=" ^ err);
       let code, out, err =
         run_cli cli config_path [ "volume"; "add"; "vol-cli" ]
       in
@@ -684,6 +787,7 @@ let () =
   run "crash pack revision" test_crash_pack_revision;
   run "preview invariant" test_preview_invariant;
   run "scrub corruption" test_scrub_corruption;
+  run "restore and usage" test_restore_and_usage;
   run "reopen catalog" test_reopen_catalog;
   run "cli" test_cli;
   if !failures = [] then Printf.printf "all %d tests passed\n" !tests_run
