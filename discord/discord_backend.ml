@@ -811,7 +811,13 @@ let bulk_delete_api t runtime ~channel_id message_ids =
         Discord.Message.bulk_delete runtime.rest ~channel_id message_ids)
   with
   | Ok () -> Ok ()
-  | Error (NotFound _) -> Ok ()
+  | Error (NotFound _) ->
+      List.fold_left
+        (fun acc message_id ->
+          match acc with
+          | Error _ as error -> error
+          | Ok () -> delete_message_api t runtime ~channel_id ~message_id)
+        (Ok ()) message_ids
   | Error error -> Error error
 
 let message_groups rows =

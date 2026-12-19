@@ -843,6 +843,12 @@ let test_purge_not_found () =
         put_result backend ~name ~data |> ok_result "bulk upload")
       names
   in
+  let message_ids =
+    List.map
+      (fun location ->
+        (Option.get (Location.parse location)).Location.message_id)
+      locations
+  in
   List.iter
     (fun location ->
       delete_result backend ~location |> ok_result "bulk tombstone")
@@ -866,7 +872,18 @@ let test_purge_not_found () =
     (purge_deleted backend |> ok_result "bulk purge 404" = 2)
     "bulk 404 should clear local rows";
   check "bulk purge called bulk endpoint" !bulk_called "bulk endpoint used";
-  check "bulk purge cleared list" (list backend = []) "cache should clear"
+  check "bulk purge cleared list" (list backend = []) "cache should clear";
+  List.iter
+    (fun message_id ->
+      check "bulk purge fallback deleted message"
+        (match Hashtbl.find_opt fake.messages message_id with
+        | Some message -> message.Fake_discord.deleted
+        | None -> false)
+        "fallback should delete each message";
+      check "bulk purge fallback used single delete"
+        (List.mem ("chan1", message_id) fake.Fake_discord.single_deletes)
+        "fallback should call single delete")
+    message_ids
 
 let test_delete_and_purge () =
   with_fake @@ fun ~sw ~net ~clock fake ->
