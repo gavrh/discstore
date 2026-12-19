@@ -389,7 +389,7 @@ module Make (B : Blob_store.S) = struct
     let now = Catalog.now () in
     let params = Chunker.params_for_max_file_bytes volume.max_file_bytes in
     let pieces = Chunker.chunk ~params data in
-    let object_id = "obj-" ^ Crypto.random_id () in
+    let object_id = Crypto.random_id () in
     let file_key = Crypto.generate_key () in
     let wrapped_file_key =
       Crypto.wrap_key ~master_key:t.master_key ~key:file_key
@@ -483,6 +483,48 @@ module Make (B : Blob_store.S) = struct
     if Crypto.blake2b_256 data <> obj.whole_hash then
       raise (Error ("object hash mismatch for " ^ id));
     data
+
+  let range_slices t id ~offset ~length =
+    let obj =
+      match Catalog.get_object t.catalog id with
+      | Some obj -> obj
+      | None -> raise (Error ("object not found: " ^ id))
+    in
+    if offset < 0 || length < 0 then raise (Error "invalid range");
+    if offset > obj.size || length > obj.size - offset then
+      raise (Error ("range out of bounds for " ^ id));
+    let chunks = Catalog.object_chunks t.catalog id in
+    let total = ref 0 in
+    let stop = offset + length in
+    let slices =
+      List.filter_map
+        (fun (chunk : Catalog.chunk) ->
+          let chunk_start = !total in
+          let chunk_end = chunk_start + chunk.plaintext_size in
+          total := chunk_end;
+          if chunk.plaintext_size <= 0 then None
+          else if chunk_end <= offset || chunk_start >= stop then None
+          else
+            let from = max offset chunk_start - chunk_start in
+            let last = min stop chunk_end - chunk_start in
+            if last <= from then None else Some (chunk, from, last - from))
+        chunks
+    in
+    if !total <> obj.size then raise (Error ("object size mismatch for " ^ id));
+    List.to_seq slices
+    |> Seq.map (fun (chunk, from, slice_len) ->
+           let plaintext = read_chunk t chunk in
+           if String.length plaintext <> chunk.plaintext_size then
+             raise (Error ("chunk size mismatch for " ^ chunk.id));
+           String.sub plaintext from slice_len)
+
+  let read_range t id ~offset ~length =
+    let buffer = Buffer.create length in
+    range_slices t id ~offset ~length
+    |> Seq.iter (fun slice -> Buffer.add_string buffer slice);
+    if Buffer.length buffer <> length then
+      raise (Error ("range size mismatch for " ^ id));
+    Buffer.contents buffer
 
   let list t = Catalog.list_objects t.catalog
 
