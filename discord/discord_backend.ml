@@ -153,15 +153,15 @@ let classify_rest_error (error : Discord.Rest.error) =
       else Protocol (Printf.sprintf "unexpected HTTP status %d" status)
 
 let current_volume_id t =
-  match t.volume_id with
-  | Some _ as volume_id -> volume_id
-  | None -> (
+  match t.resolve_channel with
+  | Some _ -> (
       match t.catalog with
-      | None -> None
+      | None -> t.volume_id
       | Some catalog ->
           Option.map
             (fun (volume : Discstore.Catalog.volume) -> volume.id)
             (Discstore.Catalog.pick_volume catalog))
+  | None -> t.volume_id
 
 let mark_unhealthy t ~status =
   t.healthy <- false;
