@@ -318,6 +318,32 @@ module Make (B : Blob_store.S) = struct
         (match existing with
         | Some _ ->
             Catalog.with_tx t.catalog (fun () ->
+                List.iter
+                  (fun (loc : Catalog.location) ->
+                    if loc.pack_id = None then
+                      Catalog.update_volume_used t.catalog ~id:loc.volume_id
+                        ~delta:(-loc.frame_length))
+                  (Catalog.get_locations t.catalog id);
+                let packs =
+                  Catalog.packs_for_chunk t.catalog id |> List.sort_uniq compare
+                in
+                List.iter
+                  (fun pid ->
+                    Catalog.delete_pack_member t.catalog ~pack_id:pid
+                      ~chunk_id:id;
+                    match Catalog.get_pack_members t.catalog pid with
+                    | [] -> (
+                        match Catalog.get_pack t.catalog pid with
+                        | Some pack ->
+                            Catalog.update_volume_used t.catalog
+                              ~id:pack.volume_id ~delta:(-pack.blob_size);
+                            Catalog.delete_pack t.catalog pid
+                        | None -> ())
+                    | members ->
+                        Catalog.update_pack_counts t.catalog ~pack_id:pid
+                          ~member_count:(List.length members)
+                          ~total_bytes:(Catalog.pack_live_bytes t.catalog pid))
+                  packs;
                 Catalog.delete_locations_for_chunk t.catalog id;
                 Catalog.delete_chunk t.catalog id)
         | None -> ());
