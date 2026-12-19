@@ -415,6 +415,28 @@ let () =
         let auth = [ ("Cookie", cookie) ] in
         let text = "hello text viewer" in
         let text_id = upload_object request ~headers:auth ~name:"note.txt" text in
+        let svg =
+          "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
+        in
+        let svg_id = upload_object request ~headers:auth ~name:"pic.svg" svg in
+        let inline_svg =
+          request ~headers:auth "GET" ("/" ^ svg_id ^ "/content?inline=1") ()
+        in
+        check_equal "inline svg status"
+          (string_of_int inline_svg.status)
+          "200";
+        check_equal "inline svg content type"
+          (Option.value ~default:"" (header inline_svg "content-type"))
+          "image/svg+xml";
+        check_equal "inline svg csp"
+          (Option.value ~default:"" (header inline_svg "content-security-policy"))
+          "default-src 'none'; sandbox";
+        let download_svg =
+          request ~headers:auth "GET" ("/" ^ svg_id ^ "/content") ()
+        in
+        check_equal "download svg no csp"
+          (Option.value ~default:"" (header download_svg "content-security-policy"))
+          "";
         let list_response = request ~headers:auth "GET" "/" () in
         check_equal "ui list status" (string_of_int list_response.status) "200";
         check "ui list has object name"

@@ -158,6 +158,10 @@ let download backend (principal : principal) request id : Web_response.reply =
               (safe_filename obj.name) );
           ("X-Content-Type-Options", "nosniff");
         ]
+        @
+        if inline then
+          [ ("Content-Security-Policy", "default-src 'none'; sandbox") ]
+        else []
       in
       let total = obj.size in
       let range =
