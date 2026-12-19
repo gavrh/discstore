@@ -74,9 +74,9 @@ let write_file path data =
     ~finally:(fun () -> close_out_noerr oc)
     (fun () -> output_string oc data)
 
-let with_store config f =
-  let store = Store.Local.create config in
-  Fun.protect ~finally:(fun () -> Store.Local.close store) (fun () -> f store)
+let with_store ~sw ~net ~clock config f =
+  let store = Discstore_discord.Backend_factory.create ~sw ~net ~clock config in
+  Fun.protect ~finally:(fun () -> Backend.close store) (fun () -> f store)
 
 let json_of_object (obj : Catalog.object_info) =
   `Assoc
@@ -121,7 +121,7 @@ let cmd_put store args =
   | [ path ] ->
       let data = read_file path in
       let name = option opts "--name" (Filename.basename path) in
-      let obj = Store.Local.put store ~name data in
+      let obj = Backend.put store ~name data in
       print_endline obj.id
   | _ -> usage ()
 
@@ -129,18 +129,18 @@ let cmd_get store args =
   let _opts, positional = parse_options [] args in
   match positional with
   | [ id ] ->
-      let data = Store.Local.get store id in
+      let data = Backend.get store id in
       output_string stdout data;
       flush stdout
   | [ id; path ] ->
-      let data = Store.Local.get store id in
+      let data = Backend.get store id in
       write_file path data
   | _ -> usage ()
 
 let cmd_ls store args =
   match parse_options [] args with
   | _, [] ->
-      Store.Local.list store
+      Backend.list store
       |> List.iter (fun (obj : Catalog.object_info) ->
           Printf.printf "%s\t%s\t%d\t%s\n" obj.id obj.name obj.size
             obj.codec_summary)
@@ -149,7 +149,7 @@ let cmd_ls store args =
 let cmd_stat store args =
   match parse_options [] args with
   | _, [ id ] ->
-      let obj, chunks = Store.Local.stat store id in
+      let obj, chunks = Backend.stat store id in
       let json =
         `Assoc
           [
@@ -165,7 +165,7 @@ let cmd_stat store args =
                            `List
                              (List.map json_of_location
                                 (Catalog.get_locations
-                                   (Store.Local.catalog store)
+                                   (Backend.catalog store)
                                    chunk.id)) );
                        ])
                    chunks) );
@@ -177,7 +177,7 @@ let cmd_stat store args =
 let cmd_rm store args =
   match parse_options [] args with
   | _, [ id ] ->
-      Store.Local.remove store id;
+      Backend.remove store id;
       print_endline id
   | _ -> usage ()
 
@@ -192,8 +192,7 @@ let cmd_volume store args =
       let channel_id = option opts "--channel" "" in
       let max_file_bytes = int_option opts "--max-file-bytes" in
       let volume =
-        Store.Local.volume_add store ?id ~guild_id ~channel_id ?max_file_bytes
-          ()
+        Backend.volume_add store ?id ~guild_id ~channel_id ?max_file_bytes ()
       in
       print_endline volume.id
   | _ -> usage ()
@@ -201,7 +200,7 @@ let cmd_volume store args =
 let cmd_fsck store args =
   match parse_options [] args with
   | _, [] ->
-      let report = Store.Local.fsck store in
+      let report = Backend.fsck store in
       if report.ok then
         Printf.printf
           "clean (objects=%d chunks=%d locations=%d intents=%d packs=%d)\n"
@@ -217,7 +216,7 @@ let cmd_fsck store args =
 let cmd_scrub store args =
   match parse_options [] args with
   | _, [] ->
-      let report = Store.Local.scrub store in
+      let report = Backend.scrub store in
       Printf.printf "scrub: checked %d chunks, %d locations, %d failures\n"
         report.checked_chunks report.checked_locations
         (List.length report.failures);
@@ -232,7 +231,7 @@ let cmd_gc store args =
   | opts, [] ->
       let grace = float_option opts "--grace" in
       let now = float_option opts "--now" in
-      let report = Store.Local.gc ?now ?grace store in
+      let report = Backend.gc ?now ?grace store in
       Printf.printf
         "gc: removed %d chunks, %d locations, %d intents, %d blobs, %d packs\n"
         report.chunks_removed report.locations_removed report.intents_removed
@@ -252,16 +251,21 @@ let () =
     in
     if args = [] then usage ();
     let config = Config.load config_path in
+    Eio_main.run @@ fun env ->
+    Eio.Switch.run @@ fun sw ->
+    let net = Eio.Stdenv.net env in
+    let clock = Eio.Stdenv.clock env in
+    let run f = with_store ~sw ~net ~clock config f in
     match args with
-    | "put" :: rest -> with_store config (fun store -> cmd_put store rest)
-    | "get" :: rest -> with_store config (fun store -> cmd_get store rest)
-    | "ls" :: rest -> with_store config (fun store -> cmd_ls store rest)
-    | "stat" :: rest -> with_store config (fun store -> cmd_stat store rest)
-    | "rm" :: rest -> with_store config (fun store -> cmd_rm store rest)
-    | "volume" :: rest -> with_store config (fun store -> cmd_volume store rest)
-    | "fsck" :: rest -> with_store config (fun store -> cmd_fsck store rest)
-    | "scrub" :: rest -> with_store config (fun store -> cmd_scrub store rest)
-    | "gc" :: rest -> with_store config (fun store -> cmd_gc store rest)
+    | "put" :: rest -> run (fun store -> cmd_put store rest)
+    | "get" :: rest -> run (fun store -> cmd_get store rest)
+    | "ls" :: rest -> run (fun store -> cmd_ls store rest)
+    | "stat" :: rest -> run (fun store -> cmd_stat store rest)
+    | "rm" :: rest -> run (fun store -> cmd_rm store rest)
+    | "volume" :: rest -> run (fun store -> cmd_volume store rest)
+    | "fsck" :: rest -> run (fun store -> cmd_fsck store rest)
+    | "scrub" :: rest -> run (fun store -> cmd_scrub store rest)
+    | "gc" :: rest -> run (fun store -> cmd_gc store rest)
     | _ -> usage ()
   with
   | Config.Error msg | Store.Error msg | Catalog.Error msg ->

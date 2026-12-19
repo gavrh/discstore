@@ -12,6 +12,11 @@ type t = {
   pack_max_object_bytes : int;
   gc_grace_seconds : float;
   master_key : string;
+  backend : string;
+  discord_batch_size : int;
+  discord_url_refresh_margin : float;
+  discord_timeout : float;
+  discord_endpoint : string option;
   listen_address : string;
   listen_port : int;
   session_ttl_seconds : float;
@@ -25,6 +30,10 @@ let default_pack_max_objects = 64
 let default_pack_max_bytes = 4 * 1024 * 1024
 let default_pack_max_object_bytes = 1024 * 1024
 let default_gc_grace_seconds = 3600.0
+let default_backend = "local"
+let default_discord_batch_size = 10
+let default_discord_url_refresh_margin = 300.0
+let default_discord_timeout = 30.0
 let default_listen_address = "127.0.0.1"
 let default_listen_port = 8080
 let default_session_ttl_seconds = 7.0 *. 86400.0
@@ -43,6 +52,11 @@ let default ?(data_dir = "") ?(master_key = "") () =
     pack_max_object_bytes = default_pack_max_object_bytes;
     gc_grace_seconds = default_gc_grace_seconds;
     master_key;
+    backend = default_backend;
+    discord_batch_size = default_discord_batch_size;
+    discord_url_refresh_margin = default_discord_url_refresh_margin;
+    discord_timeout = default_discord_timeout;
+    discord_endpoint = None;
     listen_address = default_listen_address;
     listen_port = default_listen_port;
     session_ttl_seconds = default_session_ttl_seconds;
@@ -123,6 +137,42 @@ let load path =
     gc_grace_seconds =
       float_member "gc_grace_seconds" json default_gc_grace_seconds;
     master_key;
+    backend =
+      (match string_member_opt "backend" json with
+      | None -> default_backend
+      | Some backend when backend = "local" || backend = "discord" ->
+          backend
+      | Some _ ->
+          raise
+            (Error "config field backend must be \"local\" or \"discord\""));
+    discord_batch_size =
+      (let value =
+         int_member "discord_batch_size" json default_discord_batch_size
+       in
+       if value < 1 || value > 10 then
+         raise
+           (Error
+              "config field discord_batch_size must be between 1 and 10");
+       value);
+    discord_url_refresh_margin =
+      (let value =
+         float_member "discord_url_refresh_margin" json
+           default_discord_url_refresh_margin
+       in
+       if value < 0.0 then
+         raise
+           (Error
+              "config field discord_url_refresh_margin must be \
+               non-negative");
+       value);
+    discord_timeout =
+      (let value =
+         float_member "discord_timeout" json default_discord_timeout
+       in
+       if value <= 0.0 then
+         raise (Error "config field discord_timeout must be positive");
+       value);
+    discord_endpoint = string_member_opt "discord_endpoint" json;
     listen_address =
       (match string_member_opt "listen_address" json with
       | Some s -> s

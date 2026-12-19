@@ -1,3 +1,12 @@
 (library
  (name discstore_web)
- (libraries discstore cohttp-eio http eio eio.unix yojson cryptokit unix))
+ (libraries
+  discstore
+  discstore_discord
+  cohttp-eio
+  http
+  eio
+  eio.unix
+  yojson
+  cryptokit
+  unix))
