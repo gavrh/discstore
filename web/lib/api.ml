@@ -211,14 +211,37 @@ let json_member_opt_string json name =
   | `String s -> Some (Some s)
   | _ -> None
 
-let read_body request body =
+let json_body_max_bytes = 64 * 1024
+let multipart_overhead_bytes = 64 * 1024
+let body_too_large = "request body too large"
+
+let max_object_bytes t =
+  let volumes = Catalog.list_volumes (catalog t) in
+  List.fold_left
+    (fun acc (volume : Catalog.volume) -> max acc volume.max_file_bytes)
+    t.config.default_max_file_bytes volumes
+
+let upload_body_max_bytes t =
+  max_object_bytes t + multipart_overhead_bytes
+
+let read_body ?(max_bytes = json_body_max_bytes) request body =
   try
-    let data = Eio.Flow.read_all body in
     match Http.Request.content_length request with
-    | Some expected when expected <> String.length data ->
-        Error "incomplete request body"
-    | _ -> Ok data
-  with exn -> Error ("failed to read request body: " ^ Printexc.to_string exn)
+    | Some expected when expected > max_bytes -> Error body_too_large
+    | _ ->
+        let reader =
+          Eio.Buf_read.of_flow ~max_size:(max_bytes + 1) body
+        in
+        let data = Eio.Buf_read.take_all reader in
+        if String.length data > max_bytes then Error body_too_large
+        else
+          match Http.Request.content_length request with
+          | Some expected when expected <> String.length data ->
+              Error "incomplete request body"
+          | _ -> Ok data
+  with
+  | Eio.Buf_read.Buffer_limit_exceeded -> Error body_too_large
+  | exn -> Error ("failed to read request body: " ^ Printexc.to_string exn)
 
 let parse_json data =
   try Ok (Yojson.Basic.from_string data)
@@ -402,7 +425,12 @@ let read_file path =
     ~finally:(fun () -> close_in_noerr ic)
     (fun () -> really_input_string ic (in_channel_length ic))
 
-let upload_error message = error_reply ~status:`Bad_request message
+let upload_error message =
+  if message = body_too_large then
+    error_reply ~status:`Request_entity_too_large
+      ~headers:[ ("Connection", "close") ] message
+  else error_reply ~status:`Bad_request message
+
 
 let store_error_reply exn =
   let message =
@@ -422,13 +450,14 @@ let upload_object t principal request body =
     Option.value ~default:"" (Http.Header.get headers "content-type")
   in
   let query_params = request |> parse_resource |> fun (_, _, p) -> p in
+  let max_body = upload_body_max_bytes t in
   let parsed =
     if starts_with ~prefix:"multipart/form-data" (String.lowercase_ascii (String.trim content_type)) then
-      match read_body request body with
+      match read_body ~max_bytes:max_body request body with
       | Error message -> Error message
       | Ok data -> parse_multipart content_type data
     else
-      match read_body request body with
+      match read_body ~max_bytes:max_body request body with
       | Error message -> Error message
       | Ok data ->
           let name =
@@ -620,7 +649,9 @@ let put_upload_session t principal request body id =
       match upload_offset request params with
       | Error message -> upload_error message
       | Ok offset -> (
-          match read_body request body with
+          match
+            read_body ~max_bytes:(upload_body_max_bytes t) request body
+          with
           | Error message -> upload_error message
           | Ok data ->
               let ack = session.acknowledged_offset in

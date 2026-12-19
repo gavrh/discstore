@@ -296,6 +296,20 @@ let () =
         let unknown = login request "nobody" "admin-pass" in
         check "unknown user rejected" (unknown.status = 401)
           ("status " ^ string_of_int unknown.status);
+        let oversized =
+          request
+            ~headers:
+              [
+                ("Content-Type", "application/json");
+                ("Content-Length", "100000");
+              ]
+            "POST" "/login" ()
+        in
+        check "oversized JSON rejected" (oversized.status = 413)
+          ("status " ^ string_of_int oversized.status);
+        let still_alive = request "GET" "/status" () in
+        check_equal "server alive after oversized body"
+          (string_of_int still_alive.status) "200";
         let logged_in = login request "admin" "admin-pass" in
         check_equal "login status" (string_of_int logged_in.status) "200";
         let json = Yojson.Basic.from_string logged_in.body in
