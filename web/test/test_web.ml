@@ -288,6 +288,19 @@ let () =
          "$2b$04$abcdefghijklmnopqrstuubyCG3zY1GIXMyxfivm.ClDiInHzxjiq")
       "cost 4 should need rehash"
   in
+  let test_error_handling () =
+    let reply : Api.reply =
+      Api.store_error_reply (Store.Error "/secret/path sqlite failed")
+    in
+    check "internal error status" (reply.status = `Internal_server_error)
+      "expected internal server error";
+    check "internal error generic"
+      (reply.body = "{\"error\":\"internal server error\"}")
+      reply.body;
+    check "internal error hides details"
+      (find_substring reply.body "/secret/path" 0 = None)
+      reply.body
+  in
   let test_auth () =
     with_server "auth" (fun request _port _api ->
         let bad = login request "admin" "wrong" in
@@ -772,6 +785,7 @@ let () =
           "total usage mismatch")
   in
   run "password" test_password;
+  run "error handling" test_error_handling;
   run "auth" test_auth;
   run "admin and keys" test_admin_and_keys;
   run "objects" test_objects;

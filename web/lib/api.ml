@@ -242,7 +242,10 @@ let read_body ?(max_bytes = json_body_max_bytes) request body =
           | _ -> Ok data
   with
   | Eio.Buf_read.Buffer_limit_exceeded -> Error body_too_large
-  | exn -> Error ("failed to read request body: " ^ Printexc.to_string exn)
+  | exn ->
+      Printf.eprintf "request body read failed: %s\n%!"
+        (Printexc.to_string exn);
+      Error "failed to read request body"
 
 let parse_json data =
   try Ok (Yojson.Basic.from_string data)
@@ -432,6 +435,9 @@ let upload_error message =
       ~headers:[ ("Connection", "close") ] message
   else error_reply ~status:`Bad_request message
 
+let internal_error message =
+  Printf.eprintf "internal error: %s\n%!" message;
+  error_reply ~status:`Internal_server_error "internal server error"
 
 let store_error_reply exn =
   let message =
@@ -442,8 +448,10 @@ let store_error_reply exn =
   if
     String.length message >= 17
     && String.sub (String.lowercase_ascii message) 0 17 = "object exceeds ma"
-  then error_reply ~status:`Request_entity_too_large message
-  else error_reply ~status:`Internal_server_error message
+  then
+    error_reply ~status:`Request_entity_too_large
+      "object exceeds maximum size"
+  else internal_error message
 
 let upload_object t principal request body =
   let headers = Http.Request.headers request in
@@ -955,10 +963,9 @@ let dispatch t request body =
 let handle t request body =
   try dispatch t request body
   with
-  | Store.Error msg | Catalog.Error msg ->
-      error_reply ~status:`Internal_server_error msg
-  | Config.Error msg -> error_reply ~status:`Internal_server_error msg
-  | exn -> error_reply ~status:`Internal_server_error (Printexc.to_string exn)
+  | Store.Error msg | Catalog.Error msg | Config.Error msg ->
+      internal_error msg
+  | exn -> internal_error (Printexc.to_string exn)
 
 let make_server t =
   let callback _conn request body =
