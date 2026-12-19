@@ -126,7 +126,29 @@ let test_config_defaults_and_discord () =
   in
   ignore
     (expect_config_error "config invalid batch" (fun () ->
-         Config.load invalid_batch))
+         Config.load invalid_batch));
+  let invalid_timeout =
+    write_config dir
+      [
+        ("data_dir", `String dir);
+        ("backend", `String "discord");
+        ("discord_timeout", `Int 0);
+      ]
+  in
+  ignore
+    (expect_config_error "config invalid timeout" (fun () ->
+         Config.load invalid_timeout));
+  let invalid_margin =
+    write_config dir
+      [
+        ("data_dir", `String dir);
+        ("backend", `String "discord");
+        ("discord_url_refresh_margin", `Float (-1.0));
+      ]
+  in
+  ignore
+    (expect_config_error "config invalid margin" (fun () ->
+         Config.load invalid_margin))
 
 let test_local_selection_default () =
   Unix.putenv Config.master_key_env master_key;

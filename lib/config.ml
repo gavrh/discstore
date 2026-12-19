@@ -155,10 +155,23 @@ let load path =
               "config field discord_batch_size must be between 1 and 10");
        value);
     discord_url_refresh_margin =
-      float_member "discord_url_refresh_margin" json
-        default_discord_url_refresh_margin;
+      (let value =
+         float_member "discord_url_refresh_margin" json
+           default_discord_url_refresh_margin
+       in
+       if value < 0.0 then
+         raise
+           (Error
+              "config field discord_url_refresh_margin must be \
+               non-negative");
+       value);
     discord_timeout =
-      float_member "discord_timeout" json default_discord_timeout;
+      (let value =
+         float_member "discord_timeout" json default_discord_timeout
+       in
+       if value <= 0.0 then
+         raise (Error "config field discord_timeout must be positive");
+       value);
     discord_endpoint = string_member_opt "discord_endpoint" json;
     listen_address =
       (match string_member_opt "listen_address" json with
