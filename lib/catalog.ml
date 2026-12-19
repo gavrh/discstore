@@ -211,6 +211,35 @@ CREATE TABLE IF NOT EXISTS pack_members (
 );
 CREATE INDEX IF NOT EXISTS pack_members_pack_idx ON pack_members(pack_id, ordinal);
 CREATE INDEX IF NOT EXISTS pack_members_chunk_idx ON pack_members(chunk_id);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'user',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  key_hash TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL DEFAULT '',
+  user_id TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS api_keys_user_idx ON api_keys(user_id);
+CREATE INDEX IF NOT EXISTS api_keys_hash_idx ON api_keys(key_hash);
 |}
 
 let open_ path =
@@ -854,3 +883,277 @@ let pack_live_bytes c pack_id =
 let update_pack_counts c ~pack_id ~member_count ~total_bytes =
   execute c "UPDATE packs SET member_count = ?, total_bytes = ? WHERE id = ?"
     [ d_int member_count; d_int total_bytes; d_text pack_id ]
+
+
+type user = {
+  id : string;
+  username : string;
+  password_hash : string;
+  role : string;
+  created_at : float;
+}
+
+let user_columns = "id, username, password_hash, role, created_at"
+
+let user_of_row row =
+  {
+    id = req_text row 0;
+    username = req_text row 1;
+    password_hash = req_text row 2;
+    role = req_text row 3;
+    created_at = req_float row 4;
+  }
+
+let add_user c ~id ~username ~password_hash ~role =
+  let created_at = now () in
+  execute c
+    "INSERT INTO users (id, username, password_hash, role, created_at) VALUES \
+     (?, ?, ?, ?, ?)"
+    [
+      d_text id;
+      d_text username;
+      d_text password_hash;
+      d_text role;
+      d_float created_at;
+    ];
+  { id; username; password_hash; role; created_at }
+
+let get_user c id =
+  match
+    query c ("SELECT " ^ user_columns ^ " FROM users WHERE id = ?") [ d_text id ]
+  with
+  | [] -> None
+  | row :: _ -> Some (user_of_row row)
+
+let get_user_by_username c username =
+  match
+    query c
+      ("SELECT " ^ user_columns ^ " FROM users WHERE username = ?")
+      [ d_text username ]
+  with
+  | [] -> None
+  | row :: _ -> Some (user_of_row row)
+
+let list_users c =
+  query c ("SELECT " ^ user_columns ^ " FROM users ORDER BY created_at, id") []
+  |> List.map user_of_row
+
+let update_user_password c ~id ~password_hash =
+  execute c "UPDATE users SET password_hash = ? WHERE id = ?"
+    [ d_text password_hash; d_text id ]
+
+let delete_user c id =
+  with_tx c (fun () ->
+      execute c "DELETE FROM sessions WHERE user_id = ?" [ d_text id ];
+      execute c "DELETE FROM api_keys WHERE user_id = ?" [ d_text id ];
+      execute c "DELETE FROM users WHERE id = ?" [ d_text id ];
+      Sqlite3.changes c.db > 0)
+
+type session = {
+  token_hash : string;
+  user_id : string;
+  created_at : float;
+  expires_at : float;
+}
+
+let session_columns = "token_hash, user_id, created_at, expires_at"
+
+let session_of_row row =
+  {
+    token_hash = req_text row 0;
+    user_id = req_text row 1;
+    created_at = req_float row 2;
+    expires_at = req_float row 3;
+  }
+
+let insert_session c session =
+  execute c
+    "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES \
+     (?, ?, ?, ?)"
+    [
+      d_text session.token_hash;
+      d_text session.user_id;
+      d_float session.created_at;
+      d_float session.expires_at;
+    ]
+
+let get_session c token_hash =
+  match
+    query c
+      ("SELECT " ^ session_columns ^ " FROM sessions WHERE token_hash = ?")
+      [ d_text token_hash ]
+  with
+  | [] -> None
+  | row :: _ -> Some (session_of_row row)
+
+let delete_session c token_hash =
+  execute c "DELETE FROM sessions WHERE token_hash = ?" [ d_text token_hash ]
+
+let delete_expired_sessions c ~now =
+  execute c "DELETE FROM sessions WHERE expires_at <= ?" [ d_float now ]
+
+type api_key = {
+  id : string;
+  key_hash : string;
+  label : string;
+  user_id : string;
+  revoked : bool;
+  created_at : float;
+  revoked_at : float option;
+}
+
+let api_key_columns =
+  "id, key_hash, label, user_id, revoked, created_at, revoked_at"
+
+let api_key_of_row row =
+  {
+    id = req_text row 0;
+    key_hash = req_text row 1;
+    label = req_text row 2;
+    user_id = req_text row 3;
+    revoked = req_int row 4 <> 0;
+    created_at = req_float row 5;
+    revoked_at = opt_float row 6;
+  }
+
+let add_api_key c ~id ~key_hash ~label ~user_id =
+  let created_at = now () in
+  execute c
+    "INSERT INTO api_keys (id, key_hash, label, user_id, revoked, created_at, \
+     revoked_at) VALUES (?, ?, ?, ?, 0, ?, NULL)"
+    [
+      d_text id;
+      d_text key_hash;
+      d_text label;
+      d_text user_id;
+      d_float created_at;
+    ];
+  {
+    id;
+    key_hash;
+    label;
+    user_id;
+    revoked = false;
+    created_at;
+    revoked_at = None;
+  }
+
+let get_api_key c id =
+  match
+    query c
+      ("SELECT " ^ api_key_columns ^ " FROM api_keys WHERE id = ?")
+      [ d_text id ]
+  with
+  | [] -> None
+  | row :: _ -> Some (api_key_of_row row)
+
+let get_api_key_by_hash c key_hash =
+  match
+    query c
+      ("SELECT " ^ api_key_columns ^ " FROM api_keys WHERE key_hash = ?")
+      [ d_text key_hash ]
+  with
+  | [] -> None
+  | row :: _ -> Some (api_key_of_row row)
+
+let list_api_keys c =
+  query c
+    ("SELECT " ^ api_key_columns
+   ^ " FROM api_keys ORDER BY created_at, id")
+    []
+  |> List.map api_key_of_row
+
+let revoke_api_key c ~id ~revoked_at =
+  execute c "UPDATE api_keys SET revoked = 1, revoked_at = ? WHERE id = ?"
+    [ d_float revoked_at; d_text id ];
+  Sqlite3.changes c.db > 0
+
+type upload_session = {
+  id : string;
+  object_id : string option;
+  owner : string;
+  name : string;
+  acknowledged_offset : int;
+  chunk_plan : string;
+  expires_at : float;
+  created_at : float;
+}
+
+let upload_session_columns =
+  "id, object_id, owner, name, acknowledged_offset, chunk_plan, expires_at, \
+   created_at"
+
+let upload_session_of_row row =
+  {
+    id = req_text row 0;
+    object_id = opt_text row 1;
+    owner = req_text row 2;
+    name = req_text row 3;
+    acknowledged_offset = req_int row 4;
+    chunk_plan = req_text row 5;
+    expires_at = req_float row 6;
+    created_at = req_float row 7;
+  }
+
+let insert_upload_session c session =
+  execute c
+    "INSERT INTO upload_sessions (id, object_id, owner, name, \
+     acknowledged_offset, chunk_plan, expires_at, created_at) VALUES (?, ?, ?, \
+     ?, ?, ?, ?, ?)"
+    [
+      d_text session.id;
+      d_opt_text session.object_id;
+      d_text session.owner;
+      d_text session.name;
+      d_int session.acknowledged_offset;
+      d_text session.chunk_plan;
+      d_float session.expires_at;
+      d_float session.created_at;
+    ]
+
+let get_upload_session c id =
+  match
+    query c
+      ("SELECT " ^ upload_session_columns
+     ^ " FROM upload_sessions WHERE id = ?")
+      [ d_text id ]
+  with
+  | [] -> None
+  | row :: _ -> Some (upload_session_of_row row)
+
+let update_upload_session_offset c ~id ~acknowledged_offset =
+  execute c
+    "UPDATE upload_sessions SET acknowledged_offset = ? WHERE id = ?"
+    [ d_int acknowledged_offset; d_text id ]
+
+let delete_upload_session c id =
+  execute c "DELETE FROM upload_sessions WHERE id = ?" [ d_text id ]
+
+let set_object_owner c ~id ~owner =
+  execute c "UPDATE objects SET owner = ? WHERE id = ?"
+    [ d_text owner; d_text id ];
+  Sqlite3.changes c.db > 0
+
+let list_objects_page c ?owner ~limit ~offset () =
+  let sql, params =
+    match owner with
+    | None ->
+        ( "SELECT " ^ object_columns
+          ^ " FROM objects ORDER BY created_at, id LIMIT ? OFFSET ?",
+          [ d_int limit; d_int offset ] )
+    | Some owner ->
+        ( "SELECT " ^ object_columns
+          ^ " FROM objects WHERE owner = ? ORDER BY created_at, id LIMIT ? \
+             OFFSET ?",
+          [ d_text owner; d_int limit; d_int offset ] )
+  in
+  query c sql params |> List.map object_of_row
+
+let count_objects c ?owner () =
+  let sql, params =
+    match owner with
+    | None -> ("SELECT COUNT(*) FROM objects", [])
+    | Some owner ->
+        ("SELECT COUNT(*) FROM objects WHERE owner = ?", [ d_text owner ])
+  in
+  match query c sql params with [ row ] -> req_int row 0 | _ -> 0

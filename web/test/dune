@@ -1,0 +1,12 @@
+(executable
+ (name test_web)
+ (libraries discstore discstore_web cohttp-eio http eio eio_main unix yojson))
+
+(rule
+ (alias runtest)
+ (deps test_web.exe)
+ (action
+  (setenv
+   DISCSTORE_MASTER_KEY
+   00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+   (run %{dep:test_web.exe}))))

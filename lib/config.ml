@@ -12,6 +12,11 @@ type t = {
   pack_max_object_bytes : int;
   gc_grace_seconds : float;
   master_key : string;
+  listen_address : string;
+  listen_port : int;
+  session_ttl_seconds : float;
+  cookie_secure : bool;
+  bootstrap_admin : string option;
 }
 
 let master_key_env = "DISCSTORE_MASTER_KEY"
@@ -20,6 +25,10 @@ let default_pack_max_objects = 64
 let default_pack_max_bytes = 4 * 1024 * 1024
 let default_pack_max_object_bytes = 1024 * 1024
 let default_gc_grace_seconds = 3600.0
+let default_listen_address = "127.0.0.1"
+let default_listen_port = 8080
+let default_session_ttl_seconds = 7.0 *. 86400.0
+let admin_password_env = "DISCSTORE_ADMIN_PASSWORD"
 
 let default ?(data_dir = "") ?(master_key = "") () =
   {
@@ -34,6 +43,11 @@ let default ?(data_dir = "") ?(master_key = "") () =
     pack_max_object_bytes = default_pack_max_object_bytes;
     gc_grace_seconds = default_gc_grace_seconds;
     master_key;
+    listen_address = default_listen_address;
+    listen_port = default_listen_port;
+    session_ttl_seconds = default_session_ttl_seconds;
+    cookie_secure = false;
+    bootstrap_admin = None;
   }
 
 let int_member name json default =
@@ -109,4 +123,13 @@ let load path =
     gc_grace_seconds =
       float_member "gc_grace_seconds" json default_gc_grace_seconds;
     master_key;
+    listen_address =
+      (match string_member_opt "listen_address" json with
+      | Some s -> s
+      | None -> default_listen_address);
+    listen_port = int_member "listen_port" json default_listen_port;
+    session_ttl_seconds =
+      float_member "session_ttl_seconds" json default_session_ttl_seconds;
+    cookie_secure = bool_member "cookie_secure" json false;
+    bootstrap_admin = string_member_opt "bootstrap_admin" json;
   }
