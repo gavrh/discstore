@@ -1,0 +1,112 @@
+exception Error of string
+
+type t = {
+  data_dir : string;
+  catalog_path : string;
+  blob_dir : string;
+  default_max_file_bytes : int;
+  zstd_level : int;
+  pack_enabled : bool;
+  pack_max_objects : int;
+  pack_max_bytes : int;
+  pack_max_object_bytes : int;
+  gc_grace_seconds : float;
+  master_key : string;
+}
+
+let master_key_env = "DISCSTORE_MASTER_KEY"
+let default_max_file_bytes = 20 * 1024 * 1024
+let default_pack_max_objects = 64
+let default_pack_max_bytes = 4 * 1024 * 1024
+let default_pack_max_object_bytes = 1024 * 1024
+let default_gc_grace_seconds = 3600.0
+
+let default ?(data_dir = "") ?(master_key = "") () =
+  {
+    data_dir;
+    catalog_path = Filename.concat data_dir "catalog.sqlite";
+    blob_dir = Filename.concat data_dir "blobs";
+    default_max_file_bytes;
+    zstd_level = 3;
+    pack_enabled = true;
+    pack_max_objects = default_pack_max_objects;
+    pack_max_bytes = default_pack_max_bytes;
+    pack_max_object_bytes = default_pack_max_object_bytes;
+    gc_grace_seconds = default_gc_grace_seconds;
+    master_key;
+  }
+
+let int_member name json default =
+  match Yojson.Basic.Util.member name json with
+  | `Null -> default
+  | `Int n -> n
+  | _ ->
+      raise (Error (Printf.sprintf "config field %s must be an integer" name))
+
+let float_member name json default =
+  match Yojson.Basic.Util.member name json with
+  | `Null -> default
+  | `Float f -> f
+  | `Int n -> float_of_int n
+  | _ -> raise (Error (Printf.sprintf "config field %s must be a number" name))
+
+let bool_member name json default =
+  match Yojson.Basic.Util.member name json with
+  | `Null -> default
+  | `Bool b -> b
+  | _ -> raise (Error (Printf.sprintf "config field %s must be a boolean" name))
+
+let string_member_opt name json =
+  match Yojson.Basic.Util.member name json with
+  | `Null -> None
+  | `String s -> Some s
+  | _ -> raise (Error (Printf.sprintf "config field %s must be a string" name))
+
+let load path =
+  let json =
+    try Yojson.Basic.from_file path
+    with exn ->
+      raise (Error ("cannot read config: " ^ Printexc.to_string exn))
+  in
+  if json = `Null then raise (Error "config is empty");
+  let data_dir =
+    match string_member_opt "data_dir" json with
+    | Some s -> s
+    | None -> raise (Error "config field data_dir is required")
+  in
+  let catalog_path =
+    match string_member_opt "catalog_path" json with
+    | Some s -> s
+    | None -> Filename.concat data_dir "catalog.sqlite"
+  in
+  let blob_dir =
+    match string_member_opt "blob_dir" json with
+    | Some s -> s
+    | None -> Filename.concat data_dir "blobs"
+  in
+  let master_key =
+    match Sys.getenv_opt master_key_env with
+    | Some key when String.trim key <> "" -> String.trim key
+    | _ ->
+        raise
+          (Error ("environment variable " ^ master_key_env ^ " is required"))
+  in
+  {
+    data_dir;
+    catalog_path;
+    blob_dir;
+    default_max_file_bytes =
+      (match Yojson.Basic.Util.member "max_file_bytes" json with
+      | `Null -> int_member "default_max_file_bytes" json default_max_file_bytes
+      | _ -> int_member "max_file_bytes" json default_max_file_bytes);
+    zstd_level = int_member "zstd_level" json 3;
+    pack_enabled = bool_member "pack_enabled" json true;
+    pack_max_objects =
+      int_member "pack_max_objects" json default_pack_max_objects;
+    pack_max_bytes = int_member "pack_max_bytes" json default_pack_max_bytes;
+    pack_max_object_bytes =
+      int_member "pack_max_object_bytes" json default_pack_max_object_bytes;
+    gc_grace_seconds =
+      float_member "gc_grace_seconds" json default_gc_grace_seconds;
+    master_key;
+  }
