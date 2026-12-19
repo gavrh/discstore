@@ -24,8 +24,7 @@ let config_path explicit =
       | Some path -> path
       | None -> "discstore.json")
 
-let handle_signal shutdown (_ : int) =
-  Eio.Condition.broadcast shutdown
+exception Shutdown
 
 let serve config =
   Eio_main.run @@ fun env ->
@@ -36,18 +35,35 @@ let serve config =
   Fun.protect
     ~finally:(fun () -> Api.close api)
     (fun () ->
-      let stop, stop_resolver = Eio.Promise.create () in
+      let stopped = ref false in
       let shutdown = Eio.Condition.create () in
-      Eio.Fiber.fork ~sw (fun () ->
-          Eio.Condition.await_no_mutex shutdown;
-          ignore (Eio.Promise.try_resolve stop_resolver ()));
-      Sys.set_signal Sys.sigint (Signal_handle (handle_signal shutdown));
-      Sys.set_signal Sys.sigterm (Signal_handle (handle_signal shutdown));
-      Api.run ~stop
-        ~on_error:(fun exn ->
-          Printf.eprintf "connection error: %s\n%!"
-            (Printexc.to_string exn))
-        ~sw ~net api)
+      let handle_signal (_ : int) =
+        stopped := true;
+        Eio.Condition.broadcast shutdown
+      in
+      let old_int =
+        Sys.signal Sys.sigint (Signal_handle handle_signal)
+      in
+      let old_term =
+        Sys.signal Sys.sigterm (Signal_handle handle_signal)
+      in
+      Fun.protect
+        ~finally:(fun () ->
+          Sys.set_signal Sys.sigint old_int;
+          Sys.set_signal Sys.sigterm old_term)
+        (fun () ->
+          try
+            Eio.Switch.run @@ fun server_sw ->
+            Eio.Fiber.fork ~sw:server_sw (fun () ->
+                Eio.Condition.loop_no_mutex shutdown (fun () ->
+                    if !stopped then Some () else None);
+                Eio.Switch.fail server_sw Shutdown);
+            Api.run
+              ~on_error:(fun exn ->
+                Printf.eprintf "connection error: %s\n%!"
+                  (Printexc.to_string exn))
+              ~sw:server_sw ~net api
+          with Shutdown -> ()))
 
 let admin_create config username =
   let password =
