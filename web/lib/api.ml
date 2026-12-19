@@ -5,6 +5,7 @@ type t = {
   config : Config.t;
   store : Store.Local.t;
   upload_dir : string;
+  upload_lock : Eio.Mutex.t;
 }
 
 type reply = {
@@ -27,7 +28,7 @@ let create (config : Config.t) =
   let store = Store.Local.create config in
   try
     Accounts.bootstrap_admin (Store.Local.catalog store) config;
-    { config; store; upload_dir }
+    { config; store; upload_dir; upload_lock = Eio.Mutex.create () }
   with exn ->
     Store.Local.close store;
     raise exn
@@ -645,7 +646,7 @@ let put_upload_session t principal request body id =
   let _path, _segments, params = parse_resource request in
   match load_upload_session t principal id with
   | Error reply -> reply
-  | Ok session -> (
+  | Ok _ -> (
       match upload_offset request params with
       | Error message -> upload_error message
       | Ok offset -> (
@@ -654,53 +655,70 @@ let put_upload_session t principal request body id =
           with
           | Error message -> upload_error message
           | Ok data ->
-              let ack = session.acknowledged_offset in
-              if offset <> ack then
-                json_reply ~status:`Conflict
-                  (`Assoc
-                    [
-                      ("error", `String "offset does not match acknowledged offset");
-                      ("acknowledged_offset", `Int ack);
-                    ])
-              else
-                try
-                  write_at (upload_path t session.id) offset data;
-                  let new_offset = offset + String.length data in
-                  Catalog.update_upload_session_offset (catalog t)
-                    ~id:session.id ~acknowledged_offset:new_offset;
-                  json_reply
-                    (`Assoc
-                      [
-                        ("id", `String session.id);
-                        ("name", `String session.name);
-                        ("acknowledged_offset", `Int new_offset);
-                        ("expires_at", `Float session.expires_at);
-                      ])
-                with exn -> store_error_reply exn))
+              Eio.Mutex.use_ro t.upload_lock (fun () ->
+                  match load_upload_session t principal id with
+                  | Error reply -> reply
+                  | Ok session ->
+                      let ack = session.acknowledged_offset in
+                      if offset <> ack then
+                        json_reply ~status:`Conflict
+                          (`Assoc
+                            [
+                              ( "error",
+                                `String
+                                  "offset does not match acknowledged offset"
+                              );
+                              ("acknowledged_offset", `Int ack);
+                            ])
+                      else
+                        let new_offset = offset + String.length data in
+                        if new_offset > max_object_bytes t then
+                          error_reply ~status:`Request_entity_too_large
+                            "object exceeds maximum size"
+                        else
+                          try
+                            write_at (upload_path t session.id) offset data;
+                            Catalog.update_upload_session_offset (catalog t)
+                              ~id:session.id ~acknowledged_offset:new_offset;
+                            json_reply
+                              (`Assoc
+                                [
+                                  ("id", `String session.id);
+                                  ("name", `String session.name);
+                                  ( "acknowledged_offset",
+                                    `Int new_offset );
+                                  ("expires_at", `Float session.expires_at);
+                                ])
+                          with exn -> store_error_reply exn)))
 
 let complete_upload_session t principal id =
-  match load_upload_session t principal id with
-  | Error reply -> reply
-  | Ok session -> (
-      try
-        let path = upload_path t session.id in
-        let data = if Sys.file_exists path then read_file path else "" in
-        let obj = Store.Local.put t.store ~name:session.name data in
-        ignore
-          (Catalog.set_object_owner (catalog t) ~id:obj.id ~owner:session.owner);
-        let obj = { obj with owner = session.owner } in
-        remove_upload_file t session.id;
-        Catalog.delete_upload_session (catalog t) session.id;
-        json_reply ~status:`Created (object_json obj)
-      with exn -> store_error_reply exn)
+  Eio.Mutex.use_ro t.upload_lock (fun () ->
+      match load_upload_session t principal id with
+      | Error reply -> reply
+      | Ok session -> (
+          try
+            let path = upload_path t session.id in
+            let data =
+              if Sys.file_exists path then read_file path else ""
+            in
+            let obj = Store.Local.put t.store ~name:session.name data in
+            ignore
+              (Catalog.set_object_owner (catalog t) ~id:obj.id
+                 ~owner:session.owner);
+            let obj = { obj with owner = session.owner } in
+            remove_upload_file t session.id;
+            Catalog.delete_upload_session (catalog t) session.id;
+            json_reply ~status:`Created (object_json obj)
+          with exn -> store_error_reply exn))
 
 let delete_upload_session t principal id =
-  match load_upload_session t principal id with
-  | Error reply -> reply
-  | Ok session ->
-      remove_upload_file t session.id;
-      Catalog.delete_upload_session (catalog t) session.id;
-      empty_reply ()
+  Eio.Mutex.use_ro t.upload_lock (fun () ->
+      match load_upload_session t principal id with
+      | Error reply -> reply
+      | Ok session ->
+          remove_upload_file t session.id;
+          Catalog.delete_upload_session (catalog t) session.id;
+          empty_reply ())
 
 let login t request body =
   match read_json request body with
