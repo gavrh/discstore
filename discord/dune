@@ -1,0 +1,15 @@
+(library
+ (name discstore_discord)
+ (libraries
+  discstore
+  discord
+  eio
+  eio_main
+  cohttp-eio
+  http
+  uri
+  tls
+  tls-eio
+  ca-certs
+  domain-name
+  yojson))
