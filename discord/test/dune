@@ -1,9 +1,33 @@
+(library
+ (name fake_discord_support)
+ (wrapped false)
+ (modules fake_discord)
+ (libraries cohttp-eio http eio eio_main uri yojson unix))
+
 (test
  (name test_discord)
+ (modules test_discord)
  (libraries
   discstore
   discstore_discord
   discord
+  fake_discord_support
+  cohttp-eio
+  http
+  eio
+  eio_main
+  uri
+  yojson
+  unix))
+
+(test
+ (name test_integration)
+ (modules test_integration)
+ (libraries
+  discstore
+  discstore_discord
+  discord
+  fake_discord_support
   cohttp-eio
   http
   eio

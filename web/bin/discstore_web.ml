@@ -29,11 +29,13 @@ let handle_signal shutdown (_ : int) =
 
 let serve config =
   Eio_main.run @@ fun env ->
-  let api = Api.create config in
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let clock = Eio.Stdenv.clock env in
+  let api = Api.create ~sw ~net ~clock config in
   Fun.protect
     ~finally:(fun () -> Api.close api)
     (fun () ->
-      Eio.Switch.run @@ fun sw ->
       let stop, stop_resolver = Eio.Promise.create () in
       let shutdown = Eio.Condition.create () in
       Eio.Fiber.fork ~sw (fun () ->
@@ -45,7 +47,7 @@ let serve config =
         ~on_error:(fun exn ->
           Printf.eprintf "connection error: %s\n%!"
             (Printexc.to_string exn))
-        ~sw ~net:env#net api)
+        ~sw ~net api)
 
 let admin_create config username =
   let password =
@@ -58,7 +60,11 @@ let admin_create config username =
             ^ " is required"))
   in
   if String.trim username = "" then raise (Config.Error "username is required");
-  let api = Api.create config in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let clock = Eio.Stdenv.clock env in
+  let api = Api.create ~sw ~net ~clock config in
   Fun.protect
     ~finally:(fun () -> Api.close api)
     (fun () ->

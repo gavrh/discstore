@@ -3,7 +3,8 @@ open Accounts
 
 type t = {
   config : Config.t;
-  store : Store.Local.t;
+  backend : Backend.t;
+  local_store : Store.Local.t option;
   upload_dir : string;
   upload_lock : Eio.Mutex.t;
 }
@@ -22,20 +23,31 @@ let rec mkdir_p path =
     try Sys.mkdir path 0o700 with Sys_error _ -> ()
   end
 
-let create (config : Config.t) =
+let create ?sw ?net ?clock (config : Config.t) =
   let upload_dir = Filename.concat config.data_dir "uploads" in
   mkdir_p upload_dir;
-  let store = Store.Local.create config in
+  let backend, local_store =
+    if config.Config.backend = "local" then
+      let local = Store.Local.create config in
+      (Backend.of_local_store local, Some local)
+    else
+      (Discstore_discord.Backend_factory.create ?sw ?net ?clock config, None)
+  in
   try
-    Accounts.bootstrap_admin (Store.Local.catalog store) config;
-    { config; store; upload_dir; upload_lock = Eio.Mutex.create () }
+    Accounts.bootstrap_admin (Backend.catalog backend) config;
+    { config; backend; local_store; upload_dir; upload_lock = Eio.Mutex.create () }
   with exn ->
-    Store.Local.close store;
+    Backend.close backend;
     raise exn
 
-let close t = Store.Local.close t.store
-let catalog t = Store.Local.catalog t.store
-let store t = t.store
+let close t = Backend.close t.backend
+let catalog t = Backend.catalog t.backend
+let backend t = t.backend
+
+let store t =
+  match t.local_store with
+  | Some store -> store
+  | None -> raise (Failure "store is not available with an external backend")
 
 let json_reply ?(status = `OK) ?(headers = []) json =
   {
@@ -492,7 +504,7 @@ let upload_object t principal request body =
   | Ok (None, _) -> upload_error "object name is required"
   | Ok (Some name, data) -> (
       try
-        let obj = Store.Local.put t.store ~name data in
+        let obj = Backend.put t.backend ~name data in
         ignore (Catalog.set_object_owner (catalog t) ~id:obj.id ~owner:principal.Accounts.user.id);
         let obj = { obj with owner = principal.Accounts.user.id } in
         json_reply ~status:`Created (object_json obj)
@@ -536,7 +548,7 @@ let get_object_metadata t principal id =
       error_reply ~status:`Forbidden "forbidden"
   | Some obj -> (
       try
-        let _obj, chunks = Store.Local.stat t.store id in
+        let _obj, chunks = Backend.stat t.backend id in
         let fields = object_fields obj @ [ ("chunks", `List (List.map chunk_json chunks)) ] in
         json_reply (`Assoc fields)
       with exn -> store_error_reply exn)
@@ -548,7 +560,7 @@ let download_object t principal id =
       error_reply ~status:`Forbidden "forbidden"
   | Some obj -> (
       try
-        let data = Store.Local.get t.store id in
+        let data = Backend.get t.backend id in
         text_reply ~status:`OK
           ~headers:
             [
@@ -568,7 +580,7 @@ let delete_object t principal id =
       error_reply ~status:`Forbidden "forbidden"
   | Some _ -> (
       try
-        Store.Local.remove t.store id;
+        Backend.remove t.backend id;
         empty_reply ()
       with
       | Store.Error msg when starts_with ~prefix:"object not found" msg ->
@@ -709,7 +721,7 @@ let complete_upload_session t principal id =
             let data =
               if Sys.file_exists path then read_file path else ""
             in
-            let obj = Store.Local.put t.store ~name:session.name data in
+            let obj = Backend.put t.backend ~name:session.name data in
             ignore
               (Catalog.set_object_owner (catalog t) ~id:obj.id
                  ~owner:session.owner);

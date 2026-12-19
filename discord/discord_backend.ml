@@ -37,6 +37,7 @@ type t = {
   max_connections : int option;
   idle_timeout : float option;
   channel_ids : string list;
+  resolve_channel : (unit -> (string, error) result) option;
   batch_size : int;
   max_in_flight_per_channel : int;
   max_global_in_flight : int;
@@ -151,11 +152,22 @@ let classify_rest_error (error : Discord.Rest.error) =
       else if status >= 400 then Http_4xx { status; code; body = short_body }
       else Protocol (Printf.sprintf "unexpected HTTP status %d" status)
 
+let current_volume_id t =
+  match t.volume_id with
+  | Some _ as volume_id -> volume_id
+  | None -> (
+      match t.catalog with
+      | None -> None
+      | Some catalog ->
+          Option.map
+            (fun (volume : Discstore.Catalog.volume) -> volume.id)
+            (Discstore.Catalog.pick_volume catalog))
+
 let mark_unhealthy t ~status =
   t.healthy <- false;
   let reason = Printf.sprintf "HTTP %d" status in
   t.unhealthy_reason <- Some reason;
-  match (t.catalog, t.volume_id) with
+  match (t.catalog, current_volume_id t) with
   | Some catalog, Some volume_id -> (
       try
         Discstore.Catalog.set_volume_health catalog ~id:volume_id
@@ -185,7 +197,7 @@ let build_runtime t ~sw ~net ~clock ~token () =
   { rest; scheduler; cdn; now; sleep }
 
 let make_base ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
-    ?(channel_id = "") ?(channels = []) ?(batch_size = 10)
+    ?(channel_id = "") ?(channels = []) ?resolve_channel ?(batch_size = 10)
     ?(max_in_flight_per_channel = 2) ?(max_global_in_flight = 20)
     ?(global_rps = 40) ?(max_attempts = 3) ?(max_rate_attempts = 20)
     ?(backoff_base = 0.1) ?(backoff_max = 5.0) ?(jitter = 0.1)
@@ -193,9 +205,7 @@ let make_base ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
     ?lazy_token () =
   let channel_ids =
     match channels with
-    | [] when channel_id = "" ->
-        invalid_arg "discord backend requires a channel_id"
-    | [] -> [ channel_id ]
+    | [] -> if channel_id = "" then [] else [ channel_id ]
     | channels ->
         if List.exists (fun id -> id = "") channels then
           invalid_arg "discord channel ids must not be empty";
@@ -203,6 +213,8 @@ let make_base ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
         then invalid_arg "discord channel ids must be unique";
         channels
   in
+  if channel_ids = [] && resolve_channel = None then
+    invalid_arg "discord backend requires a channel_id";
   if batch_size < 1 || batch_size > 10 then
     invalid_arg "discord batch_size must be between 1 and 10";
   if max_in_flight_per_channel < 1 then
@@ -234,6 +246,7 @@ let make_base ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
     max_connections;
     idle_timeout;
     channel_ids;
+    resolve_channel;
     batch_size;
     max_in_flight_per_channel;
     max_global_in_flight;
@@ -253,16 +266,17 @@ let make_base ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
   }
 
 let create ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
-    ?channel_id ?channels ?batch_size ?max_in_flight_per_channel
-    ?max_global_in_flight ?global_rps ?max_attempts ?max_rate_attempts
-    ?backoff_base ?backoff_max ?jitter ?url_refresh_margin ?max_file_bytes
-    ?catalog ?volume_id ~sw ~net ~clock ~token () =
+    ?channel_id ?channels ?resolve_channel ?batch_size
+    ?max_in_flight_per_channel ?max_global_in_flight ?global_rps
+    ?max_attempts ?max_rate_attempts ?backoff_base ?backoff_max ?jitter
+    ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ~sw ~net ~clock
+    ~token () =
   let t =
     make_base ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
-      ?channel_id ?channels ?batch_size ?max_in_flight_per_channel
-      ?max_global_in_flight ?global_rps ?max_attempts ?max_rate_attempts
-      ?backoff_base ?backoff_max ?jitter ?url_refresh_margin ?max_file_bytes
-      ?catalog ?volume_id ()
+      ?channel_id ?channels ?resolve_channel ?batch_size
+      ?max_in_flight_per_channel ?max_global_in_flight ?global_rps
+      ?max_attempts ?max_rate_attempts ?backoff_base ?backoff_max ?jitter
+      ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ()
   in
   let runtime = build_runtime t ~sw ~net ~clock ~token () in
   { t with runtime = Some runtime }
@@ -274,18 +288,20 @@ let strip_token = function
       if value = "" then None else Some value
 
 let create_from_env ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
-    ?channel_id ?channels ?batch_size ?max_in_flight_per_channel
-    ?max_global_in_flight ?global_rps ?max_attempts ?max_rate_attempts
-    ?backoff_base ?backoff_max ?jitter ?url_refresh_margin ?max_file_bytes
-    ?catalog ?volume_id ~sw ~net ~clock () =
+    ?channel_id ?channels ?resolve_channel ?batch_size
+    ?max_in_flight_per_channel ?max_global_in_flight ?global_rps
+    ?max_attempts ?max_rate_attempts ?backoff_base ?backoff_max ?jitter
+    ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ~sw ~net ~clock ()
+    =
   match strip_token (Sys.getenv_opt "DISCORD_TOKEN") with
   | None -> invalid_arg "DISCORD_TOKEN is not set"
   | Some token ->
       create ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
-        ?channel_id ?channels ?batch_size ?max_in_flight_per_channel
-        ?max_global_in_flight ?global_rps ?max_attempts ?max_rate_attempts
-        ?backoff_base ?backoff_max ?jitter ?url_refresh_margin ?max_file_bytes
-        ?catalog ?volume_id ~sw ~net ~clock ~token ()
+        ?channel_id ?channels ?resolve_channel ?batch_size
+        ?max_in_flight_per_channel ?max_global_in_flight ?global_rps
+        ?max_attempts ?max_rate_attempts ?backoff_base ?backoff_max ?jitter
+        ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ~sw ~net
+        ~clock ~token ()
 
 let with_runtime t f =
   match t.runtime with
@@ -366,7 +382,7 @@ let shrink_max_file_bytes t ~offending_size =
   in
   let next = if old <= 5 then 5 else min (old - 1) candidate in
   t.max_file_bytes <- next;
-  (match (t.catalog, t.volume_id) with
+  (match (t.catalog, current_volume_id t) with
   | Some catalog, Some volume_id -> (
       try
         Discstore.Catalog.execute catalog
@@ -479,9 +495,13 @@ let rec upload_items t runtime items =
   | Some (name, reason) -> Error (Quarantined { name; reason })
   | None ->
       let path_for channel_id = "/channels/" ^ channel_id ^ "/messages" in
-      let channel_id =
-        Rate_scheduler.select_channel runtime.scheduler ~meth:Discord.Rest.Post
-          ~path_for
+      let select_upload_channel () =
+        match t.resolve_channel with
+        | Some resolve -> resolve ()
+        | None ->
+            Ok
+              (Rate_scheduler.select_channel runtime.scheduler
+                 ~meth:Discord.Rest.Post ~path_for)
       in
       let nonce = Discstore.Crypto.random_hex 16 in
       let split_and_upload () =
@@ -518,12 +538,11 @@ let rec upload_items t runtime items =
             if rate_attempts >= t.max_rate_attempts then Error error
             else begin
               runtime.sleep (max 0. retry_after +. jitter_amount t);
-              let channel_id =
-                Rate_scheduler.select_channel runtime.scheduler
-                  ~meth:Discord.Rest.Post ~path_for
-              in
-              attempt ~channel_id ~attempts ~rate_attempts:(rate_attempts + 1)
-                ~shrinks ()
+              match select_upload_channel () with
+              | Error error -> Error error
+              | Ok channel_id ->
+                  attempt ~channel_id ~attempts
+                    ~rate_attempts:(rate_attempts + 1) ~shrinks ()
             end
         | Error (Http_413 { status; code }) ->
             if List.length items > 1 then split_and_upload ()
@@ -561,7 +580,10 @@ let rec upload_items t runtime items =
             Error (Poisoned { names; reason })
         | Error error -> Error error
       in
-      attempt ~channel_id ~attempts:1 ~rate_attempts:0 ~shrinks:0 ()
+      match select_upload_channel () with
+      | Error error -> Error error
+      | Ok channel_id ->
+          attempt ~channel_id ~attempts:1 ~rate_attempts:0 ~shrinks:0 ()
 
 let put_result t ~name ~data =
   if name = "" || String.contains name '/' then
