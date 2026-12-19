@@ -749,6 +749,125 @@ let test_url_cache_persistence_and_margin () =
     (List.length (Fake_discord.get_message_calls fake) = 1)
     "near-expiry URL should refresh"
 
+let test_duplicate_batch_filenames () =
+  with_fake @@ fun ~sw ~net ~clock fake ->
+  let backend = create_backend ~sw ~net ~clock ~batch_size:10 fake () in
+  let name = name_of 1500 in
+  let locations =
+    put_batch_result backend [ (name, "first"); (name, "second") ]
+    |> ok_result "duplicate filename batch"
+  in
+  check "duplicate batch locations" (List.length locations = 2) "two locations";
+  check "duplicate batch locations differ"
+    (List.nth locations 0 <> List.nth locations 1)
+    "locations should differ by attachment id";
+  check "duplicate batch one message"
+    (Fake_discord.message_count fake = 1)
+    "both attachments should be in one message";
+  check_equal "duplicate batch first data"
+    (get_result backend ~location:(List.nth locations 0)
+    |> ok_result "duplicate first get")
+    "first";
+  check_equal "duplicate batch second data"
+    (get_result backend ~location:(List.nth locations 1)
+    |> ok_result "duplicate second get")
+    "second";
+  List.iter
+    (fun location ->
+      check "duplicate batch location exists" (exists backend ~location)
+        "location should exist")
+    locations
+
+let test_exists_semantics () =
+  with_fake @@ fun ~sw ~net ~clock fake ->
+  let backend = create_backend ~sw ~net ~clock fake () in
+  let name = name_of 1600 in
+  let location =
+    put_result backend ~name ~data:"exists" |> ok_result "exists upload"
+  in
+  check "exists uploaded location" (exists backend ~location) "should exist";
+  let parsed = Option.get (Location.parse location) in
+  let wrong_filename =
+    Location.encode { parsed with Location.filename = name_of 1601 }
+  in
+  check "exists wrong filename"
+    (not (exists backend ~location:wrong_filename))
+    "filename mismatch should not exist";
+  let never_uploaded =
+    Location.encode
+      {
+        Location.channel_id = "chan1";
+        message_id = "999999";
+        attachment_id = "999999";
+        filename = name;
+      }
+  in
+  check "exists never uploaded"
+    (not (exists backend ~location:never_uploaded))
+    "unknown location should not exist";
+  check "exists invalid location"
+    (not (exists backend ~location:"not-a-location"))
+    "invalid location should not exist";
+  delete_result backend ~location |> ok_result "exists delete";
+  check "exists after tombstone"
+    (not (exists backend ~location))
+    "tombstoned location should not exist";
+  check "exists purge"
+    (purge_deleted backend |> ok_result "exists purge" = 1)
+    "message should purge";
+  check "exists after purge"
+    (not (exists backend ~location))
+    "purged location should not exist"
+
+let test_purge_not_found () =
+  with_fake @@ fun ~sw ~net ~clock fake ->
+  let backend = create_backend ~sw ~net ~clock fake () in
+  let name = name_of 1700 in
+  let location =
+    put_result backend ~name ~data:"already gone" |> ok_result "gone upload"
+  in
+  delete_result backend ~location |> ok_result "gone tombstone";
+  let parsed = Option.get (Location.parse location) in
+  Fake_discord.delete_message fake parsed.message_id;
+  check "single purge treats 404 as gone"
+    (purge_deleted backend |> ok_result "single purge 404" = 1)
+    "404 should be treated as success";
+  check "single purge cleared list" (list backend = []) "cache should clear";
+  check "single purge after 404 exists false"
+    (not (exists backend ~location))
+    "location should be gone";
+  let names = [ (name_of 1701, "bulk-1"); (name_of 1702, "bulk-2") ] in
+  let locations =
+    List.map
+      (fun (name, data) ->
+        put_result backend ~name ~data |> ok_result "bulk upload")
+      names
+  in
+  List.iter
+    (fun location ->
+      delete_result backend ~location |> ok_result "bulk tombstone")
+    locations;
+  let bulk_called = ref false in
+  fake.Fake_discord.intercept <-
+    Some
+      (fun info ->
+        if
+          info.Fake_discord.method_ = "POST"
+          && info.path = "/channels/chan1/messages/bulk-delete"
+          && not !bulk_called
+        then begin
+          bulk_called := true;
+          Respond
+            (json_error_response 404
+               {|{"message":"Unknown Message","code":10008}|})
+        end
+        else Continue);
+  check "bulk purge treats 404 as gone"
+    (purge_deleted backend |> ok_result "bulk purge 404" = 2)
+    "bulk 404 should clear local rows";
+  check "bulk purge called bulk endpoint" !bulk_called "bulk endpoint used";
+  check "bulk purge cleared list" (list backend = []) "cache should clear"
+
 let test_delete_and_purge () =
   with_fake @@ fun ~sw ~net ~clock fake ->
   let backend = create_backend ~sw ~net ~clock ~batch_size:10 fake () in
@@ -843,6 +962,9 @@ let () =
   run "url_cache_refresh_and_deleted_message"
     test_url_cache_refresh_and_deleted_message;
   run "url_cache_persistence_and_margin" test_url_cache_persistence_and_margin;
+  run "duplicate_batch_filenames" test_duplicate_batch_filenames;
+  run "exists_semantics" test_exists_semantics;
+  run "purge_not_found" test_purge_not_found;
   run "delete_and_purge" test_delete_and_purge;
   if !failures <> [] then begin
     List.rev !failures

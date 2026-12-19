@@ -416,23 +416,26 @@ let file_entries_of_message message =
 let locations_of_message t ~channel_id ~items message =
   let message_id = Discord.Message.id message in
   let attachments = Discord.Message.attachments message in
+  let indexed_attachments =
+    List.mapi (fun index attachment -> (index, attachment)) attachments
+  in
   let used = Hashtbl.create (List.length attachments + 1) in
   let find_attachment index name =
     match
       List.find_opt
-        (fun attachment ->
+        (fun (attachment_index, attachment) ->
           Discord.Attachment.name attachment = name
-          && not (Hashtbl.mem used (Discord.Attachment.name attachment)))
-        attachments
+          && not (Hashtbl.mem used attachment_index))
+        indexed_attachments
     with
-    | Some attachment ->
-        Hashtbl.replace used (Discord.Attachment.name attachment) ();
+    | Some (attachment_index, attachment) ->
+        Hashtbl.replace used attachment_index ();
         Some attachment
     | None -> (
-        match List.nth_opt attachments index with
-        | Some attachment
-          when not (Hashtbl.mem used (Discord.Attachment.name attachment)) ->
-            Hashtbl.replace used (Discord.Attachment.name attachment) ();
+        match List.nth_opt indexed_attachments index with
+        | Some (attachment_index, attachment)
+          when not (Hashtbl.mem used attachment_index) ->
+            Hashtbl.replace used attachment_index ();
             Some attachment
         | _ -> None)
   in
@@ -791,15 +794,25 @@ let delete t ~location =
 
 let delete_message_api t runtime ~channel_id ~message_id =
   let path = "/channels/" ^ channel_id ^ "/messages/" ^ message_id in
-  request_with_retry t runtime ~channel_id ~meth:Discord.Rest.Delete ~path
-    ~attempts:1 ~rate_attempts:0 (fun () ->
-      ignore (Discord.Rest.request runtime.rest Discord.Rest.Delete path))
+  match
+    request_with_retry t runtime ~channel_id ~meth:Discord.Rest.Delete ~path
+      ~attempts:1 ~rate_attempts:0 (fun () ->
+        ignore (Discord.Rest.request runtime.rest Discord.Rest.Delete path))
+  with
+  | Ok () -> Ok ()
+  | Error (NotFound _) -> Ok ()
+  | Error error -> Error error
 
 let bulk_delete_api t runtime ~channel_id message_ids =
   let path = "/channels/" ^ channel_id ^ "/messages/bulk-delete" in
-  request_with_retry t runtime ~channel_id ~meth:Discord.Rest.Post ~path
-    ~attempts:1 ~rate_attempts:0 (fun () ->
-      Discord.Message.bulk_delete runtime.rest ~channel_id message_ids)
+  match
+    request_with_retry t runtime ~channel_id ~meth:Discord.Rest.Post ~path
+      ~attempts:1 ~rate_attempts:0 (fun () ->
+        Discord.Message.bulk_delete runtime.rest ~channel_id message_ids)
+  with
+  | Ok () -> Ok ()
+  | Error (NotFound _) -> Ok ()
+  | Error error -> Error error
 
 let message_groups rows =
   let table = Hashtbl.create 16 in
@@ -891,7 +904,11 @@ let purge_deleted t =
 let exists t ~location =
   match Location.parse location with
   | None -> false
-  | Some _ -> not (Url_cache.is_deleted t.cache ~location)
+  | Some parsed ->
+      (not (Url_cache.is_deleted t.cache ~location))
+      && Url_cache.has t.cache ~channel_id:parsed.Location.channel_id
+           ~message_id:parsed.message_id ~attachment_id:parsed.attachment_id
+           ~filename:parsed.filename
 
 let list t =
   Url_cache.rows t.cache

@@ -144,6 +144,24 @@ let get t ~channel_id ~message_id ~attachment_id =
       Option.map fst
         (Hashtbl.find_opt t.urls (channel_id, message_id, attachment_id))
 
+let has t ~channel_id ~message_id ~attachment_id ~filename =
+  match t.catalog with
+  | Some catalog ->
+      Discstore.Catalog.query catalog
+        "SELECT 1 FROM discord_url_cache WHERE channel_id = ? AND message_id = \
+         ? AND attachment_id = ? AND filename = ?"
+        [
+          Discstore.Catalog.d_text channel_id;
+          Discstore.Catalog.d_text message_id;
+          Discstore.Catalog.d_text attachment_id;
+          Discstore.Catalog.d_text filename;
+        ]
+      <> []
+  | None -> (
+      match Hashtbl.find_opt t.urls (channel_id, message_id, attachment_id) with
+      | Some (_, cached_filename) -> cached_filename = filename
+      | None -> false)
+
 let delete_message t ~channel_id ~message_id =
   match t.catalog with
   | Some catalog ->
