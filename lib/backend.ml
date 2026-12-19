@@ -1,0 +1,79 @@
+module type S = sig
+  type t
+
+  val close : t -> unit
+  val catalog : t -> Catalog.t
+  val config : t -> Config.t
+  val volume_add :
+    t ->
+    ?guild_id:string ->
+    ?channel_id:string ->
+    ?max_file_bytes:int ->
+    ?id:string ->
+    unit ->
+    Catalog.volume
+  val volumes : t -> Catalog.volume list
+  val put : t -> name:string -> string -> Catalog.object_info
+  val get : t -> string -> string
+  val list : t -> Catalog.object_info list
+  val stat : t -> string -> Catalog.object_info * Catalog.chunk list
+  val remove : t -> string -> unit
+  val gc :
+    ?now:float -> ?grace:float -> t -> Store.gc_report
+  val scrub : t -> Store.scrub_report
+  val fsck : t -> Store.fsck_report
+end
+
+type t =
+  | Pack : {
+      module_ : (module S with type t = 'a);
+      value : 'a;
+      on_close : unit -> unit;
+    }
+      -> t
+
+let pack : type a.
+    ?on_close:(unit -> unit) ->
+    (module S with type t = a) ->
+    a ->
+    t =
+ fun ?(on_close = fun () -> ()) (module M) value ->
+  Pack { module_ = (module M); value; on_close }
+
+let create_local config =
+  let store = Store.Local.create config in
+  pack (module Store.Local : S with type t = Store.Local.t) store
+
+let of_local_store store =
+  pack
+    (module Store.Local : S with type t = Store.Local.t)
+    store
+
+let close (Pack { module_ = (module M); value; on_close }) =
+  Fun.protect ~finally:on_close (fun () -> M.close value)
+
+let catalog (Pack { module_ = (module M); value; _ }) = M.catalog value
+let config (Pack { module_ = (module M); value; _ }) = M.config value
+
+let volume_add (Pack { module_ = (module M); value; _ }) ?guild_id
+    ?channel_id ?max_file_bytes ?id () =
+  M.volume_add value ?guild_id ?channel_id ?max_file_bytes ?id ()
+
+let volumes (Pack { module_ = (module M); value; _ }) = M.volumes value
+
+let put (Pack { module_ = (module M); value; _ }) ~name data =
+  M.put value ~name data
+
+let get (Pack { module_ = (module M); value; _ }) id = M.get value id
+
+let list (Pack { module_ = (module M); value; _ }) = M.list value
+
+let stat (Pack { module_ = (module M); value; _ }) id = M.stat value id
+
+let remove (Pack { module_ = (module M); value; _ }) id = M.remove value id
+
+let gc ?now ?grace (Pack { module_ = (module M); value; _ }) =
+  M.gc ?now ?grace value
+
+let scrub (Pack { module_ = (module M); value; _ }) = M.scrub value
+let fsck (Pack { module_ = (module M); value; _ }) = M.fsck value
