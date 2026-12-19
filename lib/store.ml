@@ -259,6 +259,7 @@ module Make (B : Blob_store.S) = struct
                    sealed;
                    member_count = new_count;
                    total_bytes = new_total;
+                   blob_size = String.length new_blob;
                    updated_at = now;
                  };
                Catalog.update_pack_locations t.catalog ~pack_id
@@ -273,6 +274,7 @@ module Make (B : Blob_store.S) = struct
                    sealed;
                    member_count = new_count;
                    total_bytes = new_total;
+                   blob_size = String.length new_blob;
                    created_at = now;
                    updated_at = now;
                  });
@@ -480,6 +482,15 @@ module Make (B : Blob_store.S) = struct
     let intents_removed = ref 0 in
     let packs_removed = ref 0 in
     let affected_packs = Hashtbl.create 16 in
+    let freed_by_volume = Hashtbl.create 8 in
+    let add_freed volume_id bytes =
+      let current =
+        match Hashtbl.find_opt freed_by_volume volume_id with
+        | Some n -> n
+        | None -> 0
+      in
+      Hashtbl.replace freed_by_volume volume_id (current + bytes)
+    in
     Catalog.with_tx t.catalog (fun () ->
         List.iter
           (fun (chunk : Catalog.chunk) ->
@@ -491,7 +502,7 @@ module Make (B : Blob_store.S) = struct
                     Catalog.delete_pack_member t.catalog ~pack_id:pid
                       ~chunk_id:chunk.id;
                     Hashtbl.replace affected_packs pid ()
-                | None -> ())
+                | None -> add_freed loc.volume_id loc.frame_length)
               (Catalog.get_locations t.catalog chunk.id);
             Catalog.delete_locations_for_chunk t.catalog chunk.id;
             Catalog.delete_chunk t.catalog chunk.id)
@@ -500,14 +511,22 @@ module Make (B : Blob_store.S) = struct
           (fun pid () ->
             let members = Catalog.get_pack_members t.catalog pid in
             match members with
-            | [] ->
-                Catalog.delete_pack t.catalog pid;
-                incr packs_removed
+            | [] -> (
+                match Catalog.get_pack t.catalog pid with
+                | Some pack ->
+                    add_freed pack.volume_id pack.blob_size;
+                    Catalog.delete_pack t.catalog pid;
+                    incr packs_removed
+                | None -> ())
             | _ ->
                 Catalog.update_pack_counts t.catalog ~pack_id:pid
                   ~member_count:(List.length members)
                   ~total_bytes:(Catalog.pack_live_bytes t.catalog pid))
           affected_packs;
+        Hashtbl.iter
+          (fun volume_id bytes ->
+            Catalog.update_volume_used t.catalog ~id:volume_id ~delta:(-bytes))
+          freed_by_volume;
         let expired = Catalog.expire_intents t.catalog ~cutoff in
         intents_removed := List.length expired);
     let live = Hashtbl.create 64 in
@@ -729,6 +748,10 @@ module Make (B : Blob_store.S) = struct
           | Result.Ok data ->
               if not (Pack.has_valid_header data) then
                 error ("pack " ^ pack.id ^ " has invalid header")
+              else if pack.blob_size <> String.length data then
+                error
+                  (Printf.sprintf "pack %s blob_size %d but blob has %d bytes"
+                     pack.id pack.blob_size (String.length data))
               else
                 List.iter
                   (fun (m : Catalog.pack_member) ->

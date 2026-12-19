@@ -196,6 +196,7 @@ CREATE TABLE IF NOT EXISTS packs (
   sealed INTEGER NOT NULL DEFAULT 0,
   member_count INTEGER NOT NULL DEFAULT 0,
   total_bytes INTEGER NOT NULL DEFAULT 0,
+  blob_size INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -686,13 +687,14 @@ type pack = {
   sealed : bool;
   member_count : int;
   total_bytes : int;
+  blob_size : int;
   created_at : float;
   updated_at : float;
 }
 
 let pack_columns =
   "id, volume_id, blob_name, blob_location, sealed, member_count, total_bytes, \
-   created_at, updated_at"
+   blob_size, created_at, updated_at"
 
 let pack_of_row row =
   {
@@ -703,8 +705,9 @@ let pack_of_row row =
     sealed = req_int row 4 <> 0;
     member_count = req_int row 5;
     total_bytes = req_int row 6;
-    created_at = req_float row 7;
-    updated_at = req_float row 8;
+    blob_size = req_int row 7;
+    created_at = req_float row 8;
+    updated_at = req_float row 9;
   }
 
 let get_pack c id =
@@ -734,8 +737,8 @@ let get_open_pack c volume_id =
 let insert_pack c pack =
   execute c
     "INSERT INTO packs (id, volume_id, blob_name, blob_location, sealed, \
-     member_count, total_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, \
-     ?, ?, ?, ?)"
+     member_count, total_bytes, blob_size, created_at, updated_at) VALUES (?, \
+     ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     [
       d_text pack.id;
       d_text pack.volume_id;
@@ -744,6 +747,7 @@ let insert_pack c pack =
       d_bool pack.sealed;
       d_int pack.member_count;
       d_int pack.total_bytes;
+      d_int pack.blob_size;
       d_float pack.created_at;
       d_float pack.updated_at;
     ]
@@ -751,13 +755,15 @@ let insert_pack c pack =
 let update_pack c pack =
   execute c
     "UPDATE packs SET blob_name = ?, blob_location = ?, sealed = ?, \
-     member_count = ?, total_bytes = ?, updated_at = ? WHERE id = ?"
+     member_count = ?, total_bytes = ?, blob_size = ?, updated_at = ? WHERE id \
+     = ?"
     [
       d_text pack.blob_name;
       d_text pack.blob_location;
       d_bool pack.sealed;
       d_int pack.member_count;
       d_int pack.total_bytes;
+      d_int pack.blob_size;
       d_float pack.updated_at;
       d_text pack.id;
     ]
