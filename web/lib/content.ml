@@ -32,23 +32,17 @@ let query_param resource name =
       in
       String.split_on_char '&' query
       |> List.find_map (fun pair ->
-             match String.index_opt pair '=' with
-             | Some j
-               when String.sub pair 0 j = name ->
-                 Some
-                   (String.sub pair (j + 1) (String.length pair - j - 1))
-             | None when pair = name -> Some ""
-             | _ -> None)
+          match String.index_opt pair '=' with
+          | Some j when String.sub pair 0 j = name ->
+              Some (String.sub pair (j + 1) (String.length pair - j - 1))
+          | None when pair = name -> Some ""
+          | _ -> None)
 
 type range = Ignore | Satisfiable of int * int | Unsatisfiable
 
 let parse_nonneg s =
-  if s = "" || not (String.for_all (fun c -> c >= '0' && c <= '9') s) then
-    None
-  else
-    match int_of_string_opt s with
-    | Some n -> Some n
-    | None -> Some max_int
+  if s = "" || not (String.for_all (fun c -> c >= '0' && c <= '9') s) then None
+  else match int_of_string_opt s with Some n -> Some n | None -> Some max_int
 
 let parse_range header total =
   let value = String.trim header in
@@ -60,7 +54,7 @@ let parse_range header total =
     else
       match String.index_opt spec '-' with
       | None -> Ignore
-      | Some i ->
+      | Some i -> (
           let left = String.trim (String.sub spec 0 i) in
           let right =
             String.trim (String.sub spec (i + 1) (String.length spec - i - 1))
@@ -77,7 +71,7 @@ let parse_range header total =
           else
             match parse_nonneg left with
             | None -> Ignore
-            | Some start ->
+            | Some start -> (
                 if total = 0 || start >= total then Unsatisfiable
                 else if right = "" then Satisfiable (start, total - 1)
                 else
@@ -85,7 +79,7 @@ let parse_range header total =
                   | None -> Ignore
                   | Some last ->
                       if last < start then Unsatisfiable
-                      else Satisfiable (start, min last (total - 1))
+                      else Satisfiable (start, min last (total - 1))))
 
 module Slice_source = struct
   type t = {
@@ -124,8 +118,7 @@ end
 
 let flow_of_seq seq =
   let state =
-    Slice_source.
-      { slices = seq; current = ""; position = 0; exhausted = false }
+    Slice_source.{ slices = seq; current = ""; position = 0; exhausted = false }
   in
   Eio.Resource.T (state, Eio.Flow.Pi.source (module Slice_source))
 
@@ -136,7 +129,7 @@ let download backend (principal : principal) request id : Web_response.reply =
   | Some obj
     when principal.user.role <> "admin" && obj.owner <> principal.user.id ->
       error_reply `Forbidden "forbidden"
-  | Some obj ->
+  | Some obj -> (
       let headers = Http.Request.headers request in
       let is_head = Http.Request.meth request = `HEAD in
       let inline =
@@ -158,6 +151,10 @@ let download backend (principal : principal) request id : Web_response.reply =
               (safe_filename obj.name) );
           ("X-Content-Type-Options", "nosniff");
         ]
+        @
+        if inline then
+          [ ("Content-Security-Policy", "default-src 'none'; sandbox") ]
+        else []
       in
       let total = obj.size in
       let range =
@@ -183,7 +180,8 @@ let download backend (principal : principal) request id : Web_response.reply =
           let headers =
             common_headers
             @ [
-                ("Content-Range", Printf.sprintf "bytes %d-%d/%d" start last total);
+                ( "Content-Range",
+                  Printf.sprintf "bytes %d-%d/%d" start last total );
                 ("Content-Length", string_of_int length);
               ]
           in
@@ -194,12 +192,7 @@ let download backend (principal : principal) request id : Web_response.reply =
                 (flow_of_seq
                    (Backend.range_slices backend id ~offset:start ~length))
           in
-          {
-            status = `Partial_content;
-            headers;
-            body = "";
-            stream;
-          }
+          { status = `Partial_content; headers; body = ""; stream }
       | Ignore ->
           let headers =
             common_headers @ [ ("Content-Length", string_of_int total) ]
@@ -211,4 +204,4 @@ let download backend (principal : principal) request id : Web_response.reply =
                 (flow_of_seq
                    (Backend.range_slices backend id ~offset:0 ~length:total))
           in
-          { status = `OK; headers; body = ""; stream }
+          { status = `OK; headers; body = ""; stream })

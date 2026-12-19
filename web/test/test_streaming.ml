@@ -161,8 +161,7 @@ let () =
   let request env port ?(headers = []) ?(body = "") meth path () =
     Eio.Switch.run @@ fun sw ->
     let flow =
-      Eio.Net.connect ~sw env#net
-        (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
     in
     Eio.Flow.copy_string (build_request meth path headers body) flow;
     Eio.Flow.shutdown flow `Send;
@@ -174,7 +173,9 @@ let () =
     Fun.protect
       ~finally:(fun () -> remove_tree dir)
       (fun () ->
-        let base = Config.default ~data_dir:dir ~master_key:(master_key ()) () in
+        let base =
+          Config.default ~data_dir:dir ~master_key:(master_key ()) ()
+        in
         let config =
           {
             base with
@@ -228,7 +229,7 @@ let () =
     let response =
       request
         ~headers:(("Content-Type", "application/octet-stream") :: headers)
-        ~body:(body) "POST" ("/objects?name=" ^ name) ()
+        ~body "POST" ("/objects?name=" ^ name) ()
     in
     check_equal ("upload " ^ name) (string_of_int response.status) "201";
     let json = Yojson.Basic.from_string response.body in
@@ -241,8 +242,8 @@ let () =
         let login_response =
           request
             ~headers:[ ("Content-Type", "application/json") ]
-            ~body:"{\"username\":\"admin\",\"password\":\"admin-pass\"}"
-            "POST" "/login" ()
+            ~body:"{\"username\":\"admin\",\"password\":\"admin-pass\"}" "POST"
+            "/login" ()
         in
         check_equal "range login" (string_of_int login_response.status) "200";
         let token =
@@ -259,10 +260,13 @@ let () =
         let total = String.length data in
         let catalog = Api.catalog api in
         let chunks = Catalog.object_chunks catalog id in
-        check "range object multi chunk" (List.length chunks >= 2)
+        check "range object multi chunk"
+          (List.length chunks >= 2)
           (string_of_int (List.length chunks));
         let boundary = (List.hd chunks).Catalog.plaintext_size in
-        let full = request ~headers:auth "GET" ("/objects/" ^ id ^ "/content") () in
+        let full =
+          request ~headers:auth "GET" ("/objects/" ^ id ^ "/content") ()
+        in
         check_equal "full content status" (string_of_int full.status) "200";
         check_equal "full content bytes" full.body data;
         check_equal "full accepts ranges"
@@ -274,7 +278,9 @@ let () =
         let range_request header_value =
           request
             ~headers:(("Range", header_value) :: auth)
-            "GET" ("/objects/" ^ id ^ "/content") ()
+            "GET"
+            ("/objects/" ^ id ^ "/content")
+            ()
         in
         let partial = range_request "bytes=10-29" in
         check_equal "range status" (string_of_int partial.status) "206";
@@ -310,12 +316,17 @@ let () =
         check_equal "suffix range content-range"
           (Option.value ~default:"" (header suffix "content-range"))
           (Printf.sprintf "bytes %d-%d/%d" (total - 25) (total - 1) total);
-        let open_ended = range_request (Printf.sprintf "bytes=%d-" (total - 30)) in
+        let open_ended =
+          range_request (Printf.sprintf "bytes=%d-" (total - 30))
+        in
         check_equal "open ended range status"
-          (string_of_int open_ended.status) "206";
+          (string_of_int open_ended.status)
+          "206";
         check_equal "open ended range bytes" open_ended.body
           (String.sub data (total - 30) 30);
-        let clamped = range_request (Printf.sprintf "bytes=%d-999999" (total - 10)) in
+        let clamped =
+          range_request (Printf.sprintf "bytes=%d-999999" (total - 10))
+        in
         check_equal "clamped range status" (string_of_int clamped.status) "206";
         check_equal "clamped range bytes" clamped.body
           (String.sub data (total - 10) 10);
@@ -329,7 +340,9 @@ let () =
         check_equal "unsatisfiable content-range"
           (Option.value ~default:"" (header unsatisfiable "content-range"))
           (Printf.sprintf "bytes */%d" total);
-        let head = request ~headers:auth "HEAD" ("/objects/" ^ id ^ "/content") () in
+        let head =
+          request ~headers:auth "HEAD" ("/objects/" ^ id ^ "/content") ()
+        in
         check_equal "head status" (string_of_int head.status) "200";
         check_equal "head no body" head.body "";
         check_equal "head content length"
@@ -341,7 +354,9 @@ let () =
         let head_range =
           request
             ~headers:(("Range", "bytes=10-19") :: auth)
-            "HEAD" ("/objects/" ^ id ^ "/content") ()
+            "HEAD"
+            ("/objects/" ^ id ^ "/content")
+            ()
         in
         check_equal "head range status" (string_of_int head_range.status) "206";
         check_equal "head range no body" head_range.body "";
@@ -355,7 +370,8 @@ let () =
         let backend = Store.Local.backend (Api.store api) in
         let first_blob =
           match
-            Local_blob_store.get backend ~location:first_loc.Catalog.attachment_id
+            Local_blob_store.get backend
+              ~location:first_loc.Catalog.attachment_id
           with
           | Result.Ok blob -> blob
           | Result.Error e -> failwith e
@@ -377,8 +393,7 @@ let () =
             check_equal "range reads only needed chunk status"
               (string_of_int only_needed.status)
               "206";
-            check_equal "range reads only needed chunk bytes"
-              only_needed.body
+            check_equal "range reads only needed chunk bytes" only_needed.body
               (String.sub data second_start 20)))
   in
   let test_ui () =
@@ -391,7 +406,9 @@ let () =
           (Option.value ~default:"" (header root_unauth "location"))
           "/login";
         let login_page = request "GET" "/login" () in
-        check_equal "ui login page status" (string_of_int login_page.status) "200";
+        check_equal "ui login page status"
+          (string_of_int login_page.status)
+          "200";
         check "ui login page form"
           (find_substring login_page.body "action=\"/login\"" 0 <> None)
           "missing login form";
@@ -401,10 +418,11 @@ let () =
         let login_response =
           request
             ~headers:[ ("Content-Type", "application/x-www-form-urlencoded") ]
-            ~body:"username=admin&password=admin-pass"
-            "POST" "/login" ()
+            ~body:"username=admin&password=admin-pass" "POST" "/login" ()
         in
-        check_equal "ui login status" (string_of_int login_response.status) "303";
+        check_equal "ui login status"
+          (string_of_int login_response.status)
+          "303";
         check_equal "ui login location"
           (Option.value ~default:"" (header login_response "location"))
           "/";
@@ -414,7 +432,32 @@ let () =
           cookie;
         let auth = [ ("Cookie", cookie) ] in
         let text = "hello text viewer" in
-        let text_id = upload_object request ~headers:auth ~name:"note.txt" text in
+        let text_id =
+          upload_object request ~headers:auth ~name:"note.txt" text
+        in
+        let svg =
+          "<svg \
+           xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
+        in
+        let svg_id = upload_object request ~headers:auth ~name:"pic.svg" svg in
+        let inline_svg =
+          request ~headers:auth "GET" ("/" ^ svg_id ^ "/content?inline=1") ()
+        in
+        check_equal "inline svg status" (string_of_int inline_svg.status) "200";
+        check_equal "inline svg content type"
+          (Option.value ~default:"" (header inline_svg "content-type"))
+          "image/svg+xml";
+        check_equal "inline svg csp"
+          (Option.value ~default:""
+             (header inline_svg "content-security-policy"))
+          "default-src 'none'; sandbox";
+        let download_svg =
+          request ~headers:auth "GET" ("/" ^ svg_id ^ "/content") ()
+        in
+        check_equal "download svg no csp"
+          (Option.value ~default:""
+             (header download_svg "content-security-policy"))
+          "";
         let list_response = request ~headers:auth "GET" "/" () in
         check_equal "ui list status" (string_of_int list_response.status) "200";
         check "ui list has object name"
@@ -443,9 +486,7 @@ let () =
             check "ui list without blobs has name"
               (find_substring list_without_blobs.body "note.txt" 0 <> None)
               "object missing from catalog list");
-        let object_page =
-          request ~headers:auth "GET" ("/" ^ text_id) ()
-        in
+        let object_page = request ~headers:auth "GET" ("/" ^ text_id) () in
         check_equal "ui object page status"
           (string_of_int object_page.status)
           "200";
@@ -457,24 +498,21 @@ let () =
           (find_substring object_page.body "/delete" 0 <> None)
           object_page.body;
         check "ui object page ui content link"
-          (find_substring object_page.body
-             ("/" ^ text_id ^ "/content")
-             0
+          (find_substring object_page.body ("/" ^ text_id ^ "/content") 0
           <> None)
           object_page.body;
         let ui_content =
           request ~headers:auth "GET" ("/" ^ text_id ^ "/content") ()
         in
-        check_equal "ui content status"
-          (string_of_int ui_content.status)
-          "200";
+        check_equal "ui content status" (string_of_int ui_content.status) "200";
         check_equal "ui content bytes" ui_content.body text;
         check_equal "ui content length"
           (Option.value ~default:"" (header ui_content "content-length"))
           (string_of_int (String.length text));
         let multipart_body =
           "--bnd\r\n\
-           Content-Disposition: form-data; name=\"file\"; filename=\"ui-upload.txt\"\r\n\
+           Content-Disposition: form-data; name=\"file\"; \
+           filename=\"ui-upload.txt\"\r\n\
            Content-Type: text/plain\r\n\
            \r\n\
            uploaded via ui\r\n\
@@ -482,7 +520,8 @@ let () =
         in
         let upload =
           request
-            ~headers:(("Content-Type", "multipart/form-data; boundary=bnd") :: auth)
+            ~headers:
+              (("Content-Type", "multipart/form-data; boundary=bnd") :: auth)
             ~body:multipart_body "POST" "/upload" ()
         in
         check_equal "ui upload status" (string_of_int upload.status) "303";
@@ -504,11 +543,9 @@ let () =
                 (String.length uploaded_location - i - 1)
           | None -> failwith "bad upload location"
         in
-        check "ui upload bare id" (String.length uploaded_id = 32)
-          uploaded_id;
+        check "ui upload bare id" (String.length uploaded_id = 32) uploaded_id;
         let deleted =
-          request ~headers:auth "POST"
-            ("/" ^ uploaded_id ^ "/delete") ()
+          request ~headers:auth "POST" ("/" ^ uploaded_id ^ "/delete") ()
         in
         check_equal "ui delete status" (string_of_int deleted.status) "303";
         let list_after_delete = request ~headers:auth "GET" "/" () in
