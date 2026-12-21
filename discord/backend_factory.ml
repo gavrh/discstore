@@ -47,7 +47,46 @@ let create_discord ?sw ?net ?clock (config : Config.t) =
         ~catalog:adapter_catalog ?volume_id:initial_volume_id ~resolve_channel
         ~sw ~net ~clock ~token ()
     in
-    let store = Discord_store.create_with config discord in
+    let to_remote_location (loc : Location.t) : Remote.location =
+      {
+        Remote.channel_id = loc.Location.channel_id;
+        message_id = loc.message_id;
+        attachment_id = loc.attachment_id;
+        filename = loc.filename;
+      }
+    in
+    let encode_location (loc : Remote.location) =
+      Location.encode
+        {
+          Location.channel_id = loc.Remote.channel_id;
+          message_id = loc.message_id;
+          attachment_id = loc.attachment_id;
+          filename = loc.filename;
+        }
+    in
+    let remote : Remote.ops =
+      {
+        list_messages =
+          (fun ~channel_id ~before ~after ~limit ->
+            Discord_backend.list_messages_result discord ~channel_id ?before
+              ?after ~limit ());
+        describe_location =
+          (fun value ->
+            match Location.parse value with
+            | None -> None
+            | Some loc -> Some (to_remote_location loc));
+        encode_location;
+        check_location =
+          (fun loc ->
+            Discord_backend.check_location_result discord
+              ~location:(encode_location loc));
+        delete_locations =
+          (fun locations ->
+            let encoded = List.map encode_location locations in
+            Discord_backend.delete_locations_result discord ~locations:encoded);
+      }
+    in
+    let store = Discord_store.create_with ~remote config discord in
     Backend.pack ~on_close:(fun () -> Catalog.close adapter_catalog)
       (module Discord_store : Backend.S with type t = Discord_store.t)
       store

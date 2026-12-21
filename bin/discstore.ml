@@ -11,7 +11,9 @@ let usage () =
     \  rm <object-id>\n\
     \  volume add [volume-id] [--guild ID] [--channel ID] [--max-file-bytes N]\n\
     \  fsck\n\
-    \  scrub\n\
+    \  scrub [--checksum]\n\
+    \  repair\n\
+    \  rebuild [--channel ID]...\n\
     \  gc [--grace SECONDS]";
   exit 2
 
@@ -38,6 +40,11 @@ let parse_options options args =
     | [] -> (opts, List.rev positional)
   in
   loop [] [] args
+
+let all_options opts name =
+  List.filter_map
+    (fun (key, value) -> if key = name then Some value else None)
+    opts
 
 let option opts name default =
   match List.assoc_opt name opts with Some value -> value | None -> default
@@ -214,9 +221,11 @@ let cmd_fsck store args =
   | _ -> usage ()
 
 let cmd_scrub store args =
+  let checksum = List.mem "--checksum" args in
+  let args = List.filter (fun arg -> arg <> "--checksum") args in
   match parse_options [] args with
   | _, [] ->
-      let report = Backend.scrub store in
+      let report = Backend.scrub ~checksum store in
       Printf.printf "scrub: checked %d chunks, %d locations, %d failures\n"
         report.checked_chunks report.checked_locations
         (List.length report.failures);
@@ -226,6 +235,42 @@ let cmd_scrub store args =
       if report.failures <> [] then exit 1
   | _ -> usage ()
 
+let cmd_repair store args =
+  match parse_options [] args with
+  | _, [] ->
+      let report = Backend.repair store in
+      Printf.printf "repair: repaired %d locations, %d unrecoverable\n"
+        (List.length report.repaired)
+        (List.length report.unrecoverable);
+      List.iter
+        (fun (id, replica) ->
+          Printf.printf "  repaired %s (replica %d)\n" id replica)
+        report.repaired;
+      List.iter
+        (fun (id, msg) -> Printf.printf "  unrecoverable %s: %s\n" id msg)
+        report.unrecoverable;
+      if report.unrecoverable <> [] then exit 1
+  | _ -> usage ()
+
+let cmd_rebuild store args =
+  match parse_options [ "--channel" ] args with
+  | opts, [] ->
+      let channels = all_options opts "--channel" in
+      let report =
+        Backend.rebuild
+          ~channels:(if channels = [] then [] else channels)
+          store
+      in
+      Printf.printf
+        "rebuild: channels=%d messages=%d objects=%d chunks=%d locations=%d \
+         packs=%d manifests=%d errors=%d\n"
+        report.channels_scanned report.messages_scanned report.objects
+        report.chunks report.locations report.packs report.manifests
+        (List.length report.errors);
+      List.iter (fun e -> Printf.printf "  error: %s\n" e) report.errors;
+      if report.errors <> [] then exit 1
+  | _ -> usage ()
+
 let cmd_gc store args =
   match parse_options [ "--grace"; "--now" ] args with
   | opts, [] ->
@@ -233,9 +278,10 @@ let cmd_gc store args =
       let now = float_option opts "--now" in
       let report = Backend.gc ?now ?grace store in
       Printf.printf
-        "gc: removed %d chunks, %d locations, %d intents, %d blobs, %d packs\n"
+        "gc: removed %d chunks, %d locations, %d intents, %d blobs, %d packs, \
+         %d messages\n"
         report.chunks_removed report.locations_removed report.intents_removed
-        report.blobs_removed report.packs_removed
+        report.blobs_removed report.packs_removed report.messages_removed
   | _ -> usage ()
 
 let () =
@@ -265,6 +311,8 @@ let () =
     | "volume" :: rest -> run (fun store -> cmd_volume store rest)
     | "fsck" :: rest -> run (fun store -> cmd_fsck store rest)
     | "scrub" :: rest -> run (fun store -> cmd_scrub store rest)
+    | "repair" :: rest -> run (fun store -> cmd_repair store rest)
+    | "rebuild" :: rest -> run (fun store -> cmd_rebuild store rest)
     | "gc" :: rest -> run (fun store -> cmd_gc store rest)
     | _ -> usage ()
   with
