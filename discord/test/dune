@@ -51,3 +51,8 @@
   uri
   yojson
   unix))
+
+(executable
+ (name fake_discord_server)
+ (modules fake_discord_server)
+ (libraries fake_discord_support eio eio_main))

@@ -1,0 +1,18 @@
+(rule
+ (alias runtest)
+ (action
+  (run bash %{dep:soak.sh} -n 3 -b %{dep:../bin/discstore.exe})))
+
+(rule
+ (alias runtest)
+ (action
+  (run
+   bash
+   %{dep:restore-drill.sh}
+   --offline
+   -n
+   4
+   -b
+   %{dep:../bin/discstore.exe}
+   -f
+   %{dep:../discord/test/fake_discord_server.exe})))

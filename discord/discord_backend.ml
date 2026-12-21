@@ -167,6 +167,15 @@ let mark_unhealthy t ~status =
   t.healthy <- false;
   let reason = Printf.sprintf "HTTP %d" status in
   t.unhealthy_reason <- Some reason;
+  Discstore.Metrics.incr ~labels:[ ("status", string_of_int status) ]
+    ~help:"Discord rejections that marked the backend unhealthy"
+    "discstore_discord_unauthorized_total";
+  Discstore.Log.error "volume_unhealthy"
+    [
+      ("status", `Int status);
+      ( "volume",
+        match current_volume_id t with Some id -> `String id | None -> `Null );
+    ];
   match (t.catalog, current_volume_id t) with
   | Some catalog, Some volume_id -> (
       try
@@ -330,6 +339,23 @@ let backoff_delay t attempt =
   let base = t.backoff_base *. (2. ** exponent) in
   min t.backoff_max base +. jitter_amount t
 
+let record_rate_limited ~global =
+  Discstore.Metrics.incr
+    ~labels:[ ("global", string_of_bool global) ]
+    ~help:"Discord 429 responses" "discstore_discord_rate_limited_total"
+
+let record_retry error =
+  let reason =
+    match error with
+    | Timeout _ -> "timeout"
+    | Network _ -> "network"
+    | Server_error _ -> "server_error"
+    | _ -> "other"
+  in
+  Discstore.Metrics.incr ~labels:[ ("reason", reason) ]
+    ~help:"Discord requests retried after a transient error"
+    "discstore_discord_retries_total"
+
 let call_once t runtime ~channel_id ~meth ~path f =
   if not t.healthy then
     Error
@@ -358,6 +384,7 @@ let rec request_with_retry t runtime ~channel_id ~meth ~path ~attempts
   | Error (Rate_limited { retry_after; global; _ } as error) ->
       Rate_scheduler.record_rate_limit runtime.scheduler ~channel_id
         ~retry_after ~global;
+      record_rate_limited ~global;
       if rate_attempts >= t.max_rate_attempts then Error error
       else begin
         runtime.sleep (max 0. retry_after +. jitter_amount t);
@@ -367,6 +394,7 @@ let rec request_with_retry t runtime ~channel_id ~meth ~path ~attempts
   | Error ((Timeout _ | Network _ | Server_error _) as error) ->
       if attempts >= t.max_attempts then Error error
       else begin
+        record_retry error;
         runtime.sleep (backoff_delay t attempts);
         request_with_retry t runtime ~channel_id ~meth ~path
           ~attempts:(attempts + 1) ~rate_attempts f
@@ -535,6 +563,7 @@ let rec upload_items t runtime items =
         | Error (Rate_limited { retry_after; global; _ } as error) ->
             Rate_scheduler.record_rate_limit runtime.scheduler ~channel_id
               ~retry_after ~global;
+            record_rate_limited ~global;
             if rate_attempts >= t.max_rate_attempts then Error error
             else begin
               runtime.sleep (max 0. retry_after +. jitter_amount t);
@@ -565,6 +594,7 @@ let rec upload_items t runtime items =
               else Error error
         | Error ((Timeout _ | Network _ | Server_error _) as error) ->
             if attempts < t.max_attempts then begin
+              record_retry error;
               runtime.sleep (backoff_delay t attempts);
               attempt ~channel_id ~attempts:(attempts + 1) ~rate_attempts
                 ~shrinks ()
