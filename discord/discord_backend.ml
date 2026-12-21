@@ -665,6 +665,73 @@ let put_batch t items =
   | Ok locations -> Ok locations
   | Error error -> Error (error_to_string error)
 
+let parse_timestamp = function
+  | None -> None
+  | Some value ->
+      let value = String.trim value in
+      if String.length value < 19 then None
+      else
+        try
+          let year = int_of_string (String.sub value 0 4) in
+          let month = int_of_string (String.sub value 5 2) in
+          let day = int_of_string (String.sub value 8 2) in
+          let hour = int_of_string (String.sub value 11 2) in
+          let minute = int_of_string (String.sub value 14 2) in
+          let second = int_of_string (String.sub value 17 2) in
+          let civil_days y m d =
+            let y = if m <= 2 then y - 1 else y in
+            let era = (if y >= 0 then y else y - 399) / 400 in
+            let yoe = y - (era * 400) in
+            let mp = m + (if m > 2 then -3 else 9) in
+            let doy = (((153 * mp) + 2) / 5) + d - 1 in
+            let doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy in
+            (era * 146097) + doe - 719468
+          in
+          let days = civil_days year month day in
+          Some (float_of_int (((days * 86400) + (hour * 3600) + (minute * 60) + second)))
+        with _ -> None
+
+let list_messages_result t ~channel_id ?before ?after ?(limit = 100) () =
+  let path = "/channels/" ^ channel_id ^ "/messages" in
+  with_runtime t (fun runtime ->
+      match
+        request_with_retry t runtime ~channel_id ~meth:Discord.Rest.Get ~path
+          ~attempts:1 ~rate_attempts:0 (fun () ->
+            Discord.Message.list runtime.rest ~channel_id ?before ?after ~limit
+              ())
+      with
+      | Ok messages ->
+          let converted =
+            List.map
+              (fun message ->
+                let message_id = Discord.Message.id message in
+                let entries = file_entries_of_message message in
+                Url_cache.put_message t.cache ~channel_id ~message_id entries;
+                let attachments =
+                  Discord.Message.attachments message
+                  |> List.filter_map (fun attachment ->
+                         match Discord.Attachment.id attachment with
+                         | None -> None
+                         | Some attachment_id ->
+                             Some
+                               {
+                                 Discstore.Remote.attachment_id;
+                                 filename = Discord.Attachment.name attachment;
+                                 size = Discord.Attachment.size attachment;
+                               })
+                in
+                {
+                  Discstore.Remote.message_id;
+                  channel_id;
+                  timestamp =
+                    parse_timestamp (Discord.Message.timestamp message);
+                  attachments;
+                })
+              messages
+          in
+          Ok converted
+      | Error error -> Error (error_to_string error))
+
 let fetch_message t runtime ~channel_id ~message_id =
   let path = "/channels/" ^ channel_id ^ "/messages/" ^ message_id in
   match
@@ -928,6 +995,46 @@ let purge_deleted t =
       in
       delete_channels
         (Hashtbl.fold (fun k v acc -> (k, v) :: acc) by_channel []))
+
+let check_location_result t ~location =
+  match Location.parse location with
+  | None -> Error (error_to_string (Invalid_location location))
+  | Some parsed ->
+      with_runtime t (fun runtime ->
+          match
+            fetch_message t runtime ~channel_id:parsed.Location.channel_id
+              ~message_id:parsed.message_id
+          with
+          | Error error -> Error (error_to_string error)
+          | Ok message ->
+              let entries = file_entries_of_message message in
+              Url_cache.put_message t.cache
+                ~channel_id:parsed.Location.channel_id
+                ~message_id:parsed.message_id entries;
+              let found =
+                List.exists
+                  (fun (entry : Url_cache.attachment) ->
+                    entry.attachment_id = parsed.attachment_id
+                    || entry.filename = parsed.filename)
+                  entries
+              in
+              if found then Ok ()
+              else Error "attachment is missing from message")
+
+let delete_locations_result t ~locations =
+  let rec mark = function
+    | [] -> Ok ()
+    | location :: rest -> (
+        match delete_result t ~location with
+        | Error error -> Error (error_to_string error)
+        | Ok () -> mark rest)
+  in
+  match mark locations with
+  | Error error -> Error error
+  | Ok () -> (
+      match purge_deleted t with
+      | Ok count -> Ok count
+      | Error error -> Error (error_to_string error))
 
 let exists t ~location =
   match Location.parse location with

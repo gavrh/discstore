@@ -11,6 +11,7 @@ type request_info = {
   nonce : string option;
   channel_id : string option;
   message_id : string option;
+  query : (string * string) list;
   at : float;
 }
 
@@ -30,6 +31,7 @@ type message = {
   id : string;
   channel_id : string;
   nonce : string option;
+  created_at : float;
   mutable attachments : attachment list;
   mutable deleted : bool;
 }
@@ -285,12 +287,34 @@ let attachment_json (attachment : attachment) : Yojson.Safe.t =
       ("content_type", `String "application/octet-stream");
     ]
 
+let iso_of_unix value =
+  let days = int_of_float (floor (value /. 86400.0)) in
+  let seconds = value -. (float_of_int days *. 86400.0) in
+  let z = days + 719468 in
+  let era = (if z >= 0 then z else z - 146096) / 146097 in
+  let doe = z - (era * 146097) in
+  let yoe = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365 in
+  let y = yoe + (era * 400) in
+  let doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100)) in
+  let mp = ((5 * doy) + 2) / 153 in
+  let d = doy - (((153 * mp) + 2) / 5) + 1 in
+  let m = mp + if mp < 10 then 3 else -9 in
+  let y = if m <= 2 then y + 1 else y in
+  let total = int_of_float (floor seconds) in
+  let hour = total / 3600 in
+  let minute = total mod 3600 / 60 in
+  let second = total mod 60 in
+  let milli = int_of_float ((seconds -. floor seconds) *. 1000.0) in
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ" y m d hour minute second
+    milli
+
 let message_json (message : message) : Yojson.Safe.t =
   let base =
     [
       ("id", `String message.id);
       ("channel_id", `String message.channel_id);
       ("content", `String "");
+      ("timestamp", `String (iso_of_unix message.created_at));
       ("author", user_json);
       ("attachments", `List (List.map attachment_json message.attachments));
     ]
@@ -446,6 +470,7 @@ let handle_api fake info =
               id = message_id;
               channel_id;
               nonce = info.nonce;
+              created_at = now fake;
               attachments;
               deleted = false;
             }
@@ -456,6 +481,47 @@ let handle_api fake info =
               Hashtbl.replace fake.by_nonce (channel_id, nonce) message_id
           | None -> ());
           json_response 200 (message_json message))
+  | "GET", [ "channels"; channel_id; "messages" ] ->
+      let limit =
+        match List.assoc_opt "limit" info.query with
+        | Some value -> (
+            match int_of_string_opt value with
+            | Some n -> max 1 (min 100 n)
+            | None -> 50)
+        | None -> 50
+      in
+      let before = List.assoc_opt "before" info.query in
+      let after = List.assoc_opt "after" info.query in
+      let compare_id a b =
+        match (Int64.of_string_opt a, Int64.of_string_opt b) with
+        | Some x, Some y -> Int64.compare x y
+        | _ -> String.compare a b
+      in
+      let messages =
+        Hashtbl.fold
+          (fun _ message acc ->
+            if message.channel_id = channel_id && not message.deleted then
+              message :: acc
+            else acc)
+          fake.messages []
+        |> List.filter (fun message ->
+            (match before with
+              | Some value -> compare_id message.id value < 0
+              | None -> true)
+            &&
+            match after with
+            | Some value -> compare_id message.id value > 0
+            | None -> true)
+        |> List.sort (fun a b -> compare_id b.id a.id)
+        |> fun items ->
+        let rec take n acc = function
+          | [] -> List.rev acc
+          | _ when n <= 0 -> List.rev acc
+          | item :: rest -> take (n - 1) (item :: acc) rest
+        in
+        take limit [] items
+      in
+      json_response 200 (`List (List.map message_json messages))
   | "GET", [ "channels"; channel_id; "messages"; message_id ] -> (
       fake.get_message_calls <-
         fake.get_message_calls @ [ (channel_id, message_id) ];
@@ -517,7 +583,14 @@ let handle_cdn fake path =
 
 let parse_request fake request body =
   let headers = Http.Header.to_list (Http.Request.headers request) in
-  let path = Uri.path (Uri.of_string (Http.Request.resource request)) in
+  let resource = Http.Request.resource request in
+  let uri = Uri.of_string resource in
+  let path = Uri.path uri in
+  let query =
+    Uri.query uri
+    |> List.filter_map (fun (key, values) ->
+        match values with value :: _ -> Some (key, value) | [] -> None)
+  in
   let method_ = Http.Method.to_string (Http.Request.meth request) in
   let content_type =
     Option.value
@@ -554,6 +627,7 @@ let parse_request fake request body =
     nonce;
     channel_id;
     message_id;
+    query;
     at = now fake;
   }
 

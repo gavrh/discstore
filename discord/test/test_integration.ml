@@ -88,6 +88,9 @@ let test_config_defaults_and_discord () =
   check "config default discord endpoint"
     (config.discord_endpoint = None)
     "endpoint default";
+  check "config default discord channels"
+    (config.discord_channels = [])
+    "channels default";
   let path =
     write_config dir
       [
@@ -97,6 +100,8 @@ let test_config_defaults_and_discord () =
         ("discord_url_refresh_margin", `Float 120.5);
         ("discord_timeout", `Int 12);
         ("discord_endpoint", `String "http://127.0.0.1:9999");
+        ("discord_channels", `List [ `String "chan1"; `String "chan2" ]);
+        ("discord_guild_id", `String "guild1");
       ]
   in
   let config = Config.load path in
@@ -109,9 +114,12 @@ let test_config_defaults_and_discord () =
   check "config discord endpoint"
     (config.discord_endpoint = Some "http://127.0.0.1:9999")
     "endpoint";
+  check "config discord channels"
+    (config.discord_channels = [ "chan1"; "chan2" ])
+    "channels";
+  check_equal "config discord guild" config.discord_guild_id "guild1";
   let invalid_path =
-    write_config dir
-      [ ("data_dir", `String dir); ("backend", `String "other") ]
+    write_config dir [ ("data_dir", `String dir); ("backend", `String "other") ]
   in
   ignore
     (expect_config_error "config invalid backend" (fun () ->
@@ -161,10 +169,9 @@ let test_local_selection_default () =
     (fun () ->
       ignore (Backend.volume_add store ~id:"vol-local" ());
       let obj = Backend.put store ~name:"local.txt" "local payload" in
-      check_equal "local roundtrip"
-        (Backend.get store obj.id)
-        "local payload";
-      check "local blob dir used" (Sys.file_exists config.blob_dir)
+      check_equal "local roundtrip" (Backend.get store obj.id) "local payload";
+      check "local blob dir used"
+        (Sys.file_exists config.blob_dir)
         "missing local blob dir")
 
 let test_discord_selection_with_fake () =
@@ -188,9 +195,7 @@ let test_discord_selection_with_fake () =
       ]
   in
   let config = Config.load path in
-  let store =
-    Discstore_discord.Backend_factory.create ~sw ~net ~clock config
-  in
+  let store = Discstore_discord.Backend_factory.create ~sw ~net ~clock config in
   Fun.protect
     ~finally:(fun () -> Backend.close store)
     (fun () ->
@@ -198,8 +203,7 @@ let test_discord_selection_with_fake () =
         (Backend.volume_add store ~id:"vol-discord" ~guild_id:"guild1"
            ~channel_id:"chan1" ());
       let obj = Backend.put store ~name:"remote.txt" "discord payload" in
-      check_equal "discord roundtrip"
-        (Backend.get store obj.id)
+      check_equal "discord roundtrip" (Backend.get store obj.id)
         "discord payload";
       let requests = Fake_discord.requests fake in
       check "discord request reached adapter"
@@ -241,21 +245,19 @@ let test_discord_missing_token () =
   in
   (match error with
   | Some message ->
-      check "missing token names env"
-        (contains message "DISCORD_TOKEN")
-        message
+      check "missing token names env" (contains message "DISCORD_TOKEN") message
   | None -> ());
   Unix.putenv "DISCORD_TOKEN" "sensitive-token-value";
   let error =
     expect_config_error "discord token not leaked" (fun () ->
         Discstore_discord.Backend_factory.create config)
   in
-  (match error with
+  match error with
   | Some message ->
       check "runtime error hides token"
         (not (contains message "sensitive-token-value"))
         message
-  | None -> ())
+  | None -> ()
 
 let () =
   run "config_defaults_and_discord" test_config_defaults_and_discord;

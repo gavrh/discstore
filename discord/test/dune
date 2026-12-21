@@ -35,3 +35,19 @@
   uri
   yojson
   unix))
+
+(test
+ (name test_durability)
+ (modules test_durability)
+ (libraries
+  discstore
+  discstore_discord
+  discord
+  fake_discord_support
+  cohttp-eio
+  http
+  eio
+  eio_main
+  uri
+  yojson
+  unix))

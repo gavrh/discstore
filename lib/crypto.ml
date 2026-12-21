@@ -170,6 +170,37 @@ let seal ~key ~codec ~flags ~level plaintext =
     plaintext_size;
   }
 
+type header = {
+  version : int;
+  codec : Codec.t;
+  flags : int;
+  nonce : string;
+  plaintext_size : int;
+}
+
+let parse_header container =
+  if String.length container < header_length then
+    Result.Error "chunk container is too short"
+  else
+    let version = Char.code container.[0] in
+    match Codec.of_int (Char.code container.[1]) with
+    | None -> Result.Error "unknown codec byte"
+    | Some codec ->
+        let flags = Char.code container.[2] in
+        let nonce = hex_encode (String.sub container 3 nonce_length) in
+        let plaintext_size_i64 = String.get_int64_be container 15 in
+        if plaintext_size_i64 < 0L || plaintext_size_i64 > Int64.of_int max_int
+        then Result.Error "invalid plaintext length"
+        else
+          Result.Ok
+            {
+              version;
+              codec;
+              flags;
+              nonce;
+              plaintext_size = Int64.to_int plaintext_size_i64;
+            }
+
 let unseal ~key container =
   if String.length container < header_length + tag_length then
     Result.Error "chunk container is too short"

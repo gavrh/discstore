@@ -22,7 +22,9 @@ module type S = sig
   val remove : t -> string -> unit
   val gc :
     ?now:float -> ?grace:float -> t -> Store.gc_report
-  val scrub : t -> Store.scrub_report
+  val scrub : ?checksum:bool -> t -> Store.scrub_report
+  val repair : ?checksum:bool -> t -> Store.repair_report
+  val rebuild : ?channels:string list -> t -> Store.rebuild_report
   val fsck : t -> Store.fsck_report
 end
 
@@ -83,5 +85,13 @@ let remove (Pack { module_ = (module M); value; _ }) id = M.remove value id
 let gc ?now ?grace (Pack { module_ = (module M); value; _ }) =
   M.gc ?now ?grace value
 
-let scrub (Pack { module_ = (module M); value; _ }) = M.scrub value
+let scrub ?checksum (Pack { module_ = (module M); value; _ }) =
+  M.scrub ?checksum value
+
+let repair ?checksum (Pack { module_ = (module M); value; _ }) =
+  M.repair ?checksum value
+
+let rebuild ?channels (Pack { module_ = (module M); value; _ }) =
+  M.rebuild ?channels value
+
 let fsck (Pack { module_ = (module M); value; _ }) = M.fsck value
