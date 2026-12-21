@@ -52,8 +52,8 @@ let content_type_of_name name =
   | "flac" -> "audio/flac"
   | "m4a" -> "audio/mp4"
   | "aac" -> "audio/aac"
-  | "txt" | "md" | "csv" | "json" | "xml" | "log" | "ini" | "cfg"
-  | "yml" | "yaml" | "html" | "htm" | "css" | "js" | "ml" | "mli" | "sh"
-  | "diff" | "patch" ->
+  | "txt" | "md" | "csv" | "json" | "xml" | "log" | "ini" | "cfg" | "yml"
+  | "yaml" | "html" | "htm" | "css" | "js" | "ml" | "mli" | "sh" | "diff"
+  | "patch" ->
       "text/plain; charset=utf-8"
   | _ -> "application/octet-stream"
