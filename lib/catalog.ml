@@ -611,8 +611,26 @@ let delete_locations_for_chunk c chunk_id =
 
 let update_pack_locations c ~pack_id ~blob_location ~blob_name =
   execute c
-    "UPDATE locations SET attachment_id = ?, blob_name = ? WHERE pack_id = ?"
+    "UPDATE locations SET attachment_id = ?, blob_name = ? WHERE pack_id = ? \
+     AND replica_index = 0"
     [ d_text blob_location; d_text blob_name; d_text pack_id ]
+
+let update_pack_replica_locations c ~pack_id ~replica_index ~volume_id
+    ~channel_id ~message_id ~blob_location ~blob_name ~verified_at =
+  execute c
+    "UPDATE locations SET volume_id = ?, channel_id = ?, message_id = ?, \
+     attachment_id = ?, blob_name = ?, verified_at = ?, state = 'present' \
+     WHERE pack_id = ? AND replica_index = ?"
+    [
+      d_text volume_id;
+      d_text channel_id;
+      d_text message_id;
+      d_text blob_location;
+      d_text blob_name;
+      d_float verified_at;
+      d_text pack_id;
+      d_int replica_index;
+    ]
 
 let mark_location_missing c ~chunk_id ~volume_id ~replica_index =
   execute c

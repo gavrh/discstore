@@ -61,6 +61,15 @@ let codec_summary codecs =
 let pack_codec_char codecs =
   match codec_summary codecs with "stored" -> "s" | "zstd" -> "z" | _ -> "m"
 
+type replica = {
+  replica_channels : string list;
+  replica_guild_id : string;
+  replica_put :
+    channel_id:string -> name:string -> data:string -> (string, string) result;
+}
+
+let replica_index = 1
+
 module Make (B : Blob_store.S) = struct
   type t = {
     config : Config.t;
@@ -68,9 +77,10 @@ module Make (B : Blob_store.S) = struct
     blob : B.t;
     master_key : string;
     remote : Remote.ops option;
+    replica : replica option;
   }
 
-  let create_with ?remote (config : Config.t) blob =
+  let create_with ?remote ?replica (config : Config.t) blob =
     let master_key =
       match Crypto.parse_master_key config.master_key with
       | Result.Ok _ -> String.trim config.master_key
@@ -79,7 +89,7 @@ module Make (B : Blob_store.S) = struct
     mkdir_p (Filename.dirname config.catalog_path);
     mkdir_p config.blob_dir;
     let catalog = Catalog.open_ config.catalog_path in
-    { config; catalog; blob; master_key; remote }
+    { config; catalog; blob; master_key; remote; replica }
 
   let create (config : Config.t) =
     let blob = B.create config.blob_dir in
@@ -138,8 +148,72 @@ module Make (B : Blob_store.S) = struct
 
   let filename_codec codec = String.make 1 (Codec.char_of codec)
 
-  let store_standalone t ~(volume : Catalog.volume) ~object_id ~ordinal
-      ~(chunk : Catalog.chunk) ~container ~now =
+  let replica_target t ~(primary : Catalog.volume) =
+    match t.replica with
+    | None -> None
+    | Some replica -> (
+        match
+          List.find_opt
+            (fun channel_id ->
+              channel_id <> "" && channel_id <> primary.channel_id)
+            replica.replica_channels
+        with
+        | None -> None
+        | Some channel_id ->
+            let volume =
+              match Catalog.get_volume_by_channel t.catalog channel_id with
+              | Some volume -> volume
+              | None ->
+                  Catalog.add_volume t.catalog
+                    ~id:("vol-" ^ Crypto.random_id ())
+                    ~guild_id:replica.replica_guild_id ~channel_id
+                    ~max_file_bytes:primary.max_file_bytes
+            in
+            if volume.id = primary.id then None else Some (replica, volume))
+
+  let message_id_of_location t location =
+    match t.remote with
+    | None -> ""
+    | Some remote -> (
+        match remote.describe_location location with
+        | Some loc -> loc.Remote.message_id
+        | None -> "")
+
+  let put_replica t ((replica : replica), (volume : Catalog.volume)) ~name
+      ~data =
+    let result =
+      try replica.replica_put ~channel_id:volume.channel_id ~name ~data
+      with exn -> Result.Error (Printexc.to_string exn)
+    in
+    match result with
+    | Result.Error e -> Result.Error e
+    | Result.Ok location -> Result.Ok (location, message_id_of_location t location)
+
+  let replica_location ~(chunk : Catalog.chunk) ~(volume : Catalog.volume)
+      ~result ~blob_name ~pack_id ~frame_offset ~frame_length ~now =
+    let attachment_id, message_id, state, verified_at =
+      match result with
+      | Result.Ok (location, message_id) ->
+          (location, message_id, "present", Some now)
+      | Result.Error _ -> ("", "", "missing", None)
+    in
+    {
+      Catalog.chunk_id = chunk.id;
+      volume_id = volume.id;
+      channel_id = volume.channel_id;
+      message_id;
+      attachment_id;
+      replica_index;
+      verified_at;
+      state;
+      blob_name;
+      pack_id;
+      frame_offset;
+      frame_length;
+    }
+
+  let store_standalone ?(replicate = true) t ~(volume : Catalog.volume)
+      ~object_id ~ordinal ~(chunk : Catalog.chunk) ~container ~now =
     let blob_name =
       Naming.encode
         {
@@ -161,6 +235,14 @@ module Make (B : Blob_store.S) = struct
       | Result.Error e -> raise (Error e)
     in
     let stored_size = String.length container in
+    let replica =
+      if not replicate then None
+      else
+        Option.map
+          (fun ((_, replica_volume) as target) ->
+            (replica_volume, put_replica t target ~name:blob_name ~data:container))
+          (replica_target t ~primary:volume)
+    in
     try
       Catalog.with_tx t.catalog (fun () ->
           Catalog.insert_chunk t.catalog chunk;
@@ -180,6 +262,18 @@ module Make (B : Blob_store.S) = struct
               frame_length = stored_size;
             };
           Catalog.update_volume_used t.catalog ~id:volume.id ~delta:stored_size;
+          (match replica with
+          | None -> ()
+          | Some (replica_volume, result) -> (
+              Catalog.insert_location t.catalog
+                (replica_location ~chunk ~volume:replica_volume ~result
+                   ~blob_name ~pack_id:None ~frame_offset:0
+                   ~frame_length:stored_size ~now);
+              match result with
+              | Result.Ok _ ->
+                  Catalog.update_volume_used t.catalog ~id:replica_volume.id
+                    ~delta:stored_size
+              | Result.Error _ -> ()));
           Catalog.delete_intent t.catalog intent.id)
     with exn -> (
       match exn with Catalog.Error e -> raise (Error e) | _ -> raise exn)
@@ -279,6 +373,25 @@ module Make (B : Blob_store.S) = struct
       match old_pack with Some _ -> String.length old_data | None -> 0
     in
     let delta = String.length new_blob - old_size in
+    let replica =
+      match replica_target t ~primary:volume with
+      | None -> None
+      | Some ((_, replica_volume) as target) ->
+          let member_replicas =
+            List.map
+              (fun (member : Catalog.pack_member) ->
+                ( member,
+                  Catalog.get_locations t.catalog member.chunk_id
+                  |> List.find_opt (fun (loc : Catalog.location) ->
+                         loc.replica_index = replica_index
+                         && loc.pack_id = Some pack_id) ))
+              existing_members
+          in
+          let result =
+            put_replica t target ~name:new_blob_name ~data:new_blob
+          in
+          Some (replica_volume, member_replicas, result)
+    in
     (try
        Catalog.with_tx t.catalog (fun () ->
            Catalog.insert_chunk t.catalog chunk;
@@ -335,9 +448,65 @@ module Make (B : Blob_store.S) = struct
                frame_length;
              };
            Catalog.update_volume_used t.catalog ~id:volume.id ~delta;
+           (match replica with
+           | None -> ()
+           | Some (replica_volume, member_replicas, result) ->
+               (match result with
+               | Result.Error _ -> ()
+               | Result.Ok (location, message_id) ->
+                   Catalog.update_pack_replica_locations t.catalog ~pack_id
+                     ~replica_index ~volume_id:replica_volume.id
+                     ~channel_id:replica_volume.channel_id ~message_id
+                     ~blob_location:location ~blob_name:new_blob_name
+                     ~verified_at:now;
+                   let healed_bytes =
+                     List.fold_left
+                       (fun total
+                            ((member : Catalog.pack_member), existing) ->
+                         match (existing : Catalog.location option) with
+                         | Some loc when loc.state = "present" -> total
+                         | Some _ -> total + member.frame_length
+                         | None ->
+                             Catalog.insert_location t.catalog
+                               {
+                                 Catalog.chunk_id = member.chunk_id;
+                                 volume_id = replica_volume.id;
+                                 channel_id = replica_volume.channel_id;
+                                 message_id;
+                                 attachment_id = location;
+                                 replica_index;
+                                 verified_at = Some now;
+                                 state = "present";
+                                 blob_name = new_blob_name;
+                                 pack_id = Some pack_id;
+                                 frame_offset = member.frame_offset;
+                                 frame_length = member.frame_length;
+                               };
+                             total + member.frame_length)
+                       0 member_replicas
+                   in
+                   Catalog.update_volume_used t.catalog ~id:replica_volume.id
+                     ~delta:(healed_bytes + frame_length));
+               Catalog.insert_location t.catalog
+                 (replica_location ~chunk ~volume:replica_volume ~result
+                    ~blob_name:new_blob_name ~pack_id:(Some pack_id)
+                    ~frame_offset:new_offset ~frame_length ~now));
            Catalog.delete_intent t.catalog intent.id)
      with exn -> (
        match exn with Catalog.Error e -> raise (Error e) | _ -> raise exn));
+    (match replica with
+    | Some (_, member_replicas, Result.Ok (location, _)) ->
+        member_replicas
+        |> List.filter_map (fun (_, existing) ->
+               match (existing : Catalog.location option) with
+               | Some loc
+                 when loc.attachment_id <> "" && loc.attachment_id <> location ->
+                   Some loc.attachment_id
+               | _ -> None)
+        |> List.sort_uniq compare
+        |> List.iter (fun old_location ->
+               ignore (B.delete t.blob ~location:old_location))
+    | _ -> ());
     match old_pack with
     | Some p -> ignore (B.delete t.blob ~location:p.blob_location)
     | None -> ()
@@ -353,7 +522,7 @@ module Make (B : Blob_store.S) = struct
             Catalog.with_tx t.catalog (fun () ->
                 List.iter
                   (fun (loc : Catalog.location) ->
-                    if loc.pack_id = None then
+                    if loc.pack_id = None || loc.replica_index > 0 then
                       Catalog.update_volume_used t.catalog ~id:loc.volume_id
                         ~delta:(-loc.frame_length))
                   (Catalog.get_locations t.catalog id);
@@ -485,7 +654,7 @@ module Make (B : Blob_store.S) = struct
             Catalog.with_tx t.catalog (fun () ->
                 List.iter
                   (fun (loc : Catalog.location) ->
-                    if loc.pack_id = None then
+                    if loc.pack_id = None || loc.replica_index > 0 then
                       Catalog.update_volume_used t.catalog ~id:loc.volume_id
                         ~delta:(-loc.frame_length))
                   (Catalog.get_locations t.catalog id);
@@ -535,8 +704,8 @@ module Make (B : Blob_store.S) = struct
             created_at = now;
           }
         in
-        store_standalone t ~volume ~object_id ~ordinal:0 ~chunk
-          ~container:sealed.container ~now;
+        store_standalone ~replicate:false t ~volume ~object_id ~ordinal:0
+          ~chunk ~container:sealed.container ~now;
         chunk
 
   let put t ~name data =
@@ -866,11 +1035,11 @@ module Make (B : Blob_store.S) = struct
               (fun (loc : Catalog.location) ->
                 incr locations_removed;
                 match loc.pack_id with
-                | Some pid ->
+                | Some pid when loc.replica_index = 0 ->
                     Catalog.delete_pack_member t.catalog ~pack_id:pid
                       ~chunk_id:chunk.id;
                     Hashtbl.replace affected_packs pid ()
-                | None -> add_freed loc.volume_id loc.frame_length)
+                | _ -> add_freed loc.volume_id loc.frame_length)
               (Catalog.get_locations t.catalog chunk.id);
             Catalog.delete_locations_for_chunk t.catalog chunk.id;
             Catalog.delete_chunk t.catalog chunk.id)
@@ -1142,7 +1311,18 @@ module Make (B : Blob_store.S) = struct
                 flags = chunk.flags;
               }
           in
-          (match B.put t.blob ~name:blob_name ~data:container with
+          let put_result =
+            match (bad.replica_index, t.replica) with
+            | index, Some replica when index > 0 -> (
+                match Catalog.get_volume t.catalog bad.volume_id with
+                | Some volume when volume.channel_id <> "" ->
+                    Result.map fst
+                      (put_replica t (replica, volume) ~name:blob_name
+                         ~data:container)
+                | _ -> B.put t.blob ~name:blob_name ~data:container)
+            | _ -> B.put t.blob ~name:blob_name ~data:container
+          in
+          (match put_result with
           | Result.Error e -> unrecoverable := (chunk.id, e) :: !unrecoverable
           | Result.Ok new_location -> (
               let channel_id, message_id =
@@ -1169,8 +1349,7 @@ module Make (B : Blob_store.S) = struct
                         frame_length = String.length container;
                       };
                     (match bad.pack_id with
-                    | None -> ()
-                    | Some pack_id ->
+                    | Some pack_id when bad.replica_index = 0 ->
                         Catalog.delete_pack_member t.catalog ~pack_id
                           ~chunk_id:chunk.id;
                         let members =
@@ -1187,7 +1366,8 @@ module Make (B : Blob_store.S) = struct
                           Catalog.update_pack_counts t.catalog ~pack_id
                             ~member_count:(List.length members)
                             ~total_bytes:
-                              (Catalog.pack_live_bytes t.catalog pack_id));
+                              (Catalog.pack_live_bytes t.catalog pack_id)
+                    | _ -> ());
                     repaired := (chunk.id, bad.replica_index) :: !repaired)
               with exn ->
                 unrecoverable :=
@@ -1221,9 +1401,15 @@ module Make (B : Blob_store.S) = struct
              if volume.channel_id = "" then None
              else Some volume.channel_id)
     in
+    let replica_channels =
+      match t.replica with
+      | Some replica -> List.filter (fun c -> c <> "") replica.replica_channels
+      | None -> []
+    in
     let channels =
       List.sort_uniq compare
-        (channels @ catalog_channels @ t.config.discord_channels)
+        (channels @ catalog_channels @ t.config.discord_channels
+       @ replica_channels)
     in
     let errors = ref [] in
     let messages_scanned = ref 0 in
@@ -1294,55 +1480,56 @@ module Make (B : Blob_store.S) = struct
                   message.attachments)
               messages)
       channels;
-    let chunks_by_filename = Hashtbl.create 128 in
-    let latest_chunk_by_id = Hashtbl.create 128 in
+    let chunk_copies_by_name = Hashtbl.create 128 in
+    let chunk_copies_by_id = Hashtbl.create 128 in
     List.iter
       (fun (scanned : scanned_attachment) ->
-        let previous =
-          Hashtbl.find_opt chunks_by_filename scanned.attachment.filename
-        in
-        let replace =
-          match previous with
-          | None -> true
-          | Some old ->
-              compare_message_id scanned.message.message_id
-                old.message.message_id
-              >= 0
-        in
-        if replace then
-          Hashtbl.replace chunks_by_filename scanned.attachment.filename
-            scanned;
+        Hashtbl.add chunk_copies_by_name scanned.attachment.filename scanned;
         if scanned.name.kind = Naming.Chunk then
-          match Hashtbl.find_opt latest_chunk_by_id scanned.name.hash with
-          | None ->
-              Hashtbl.replace latest_chunk_by_id scanned.name.hash scanned
-          | Some old ->
-              if
-                compare_message_id scanned.message.message_id
-                  old.message.message_id
-                >= 0
-              then
-                Hashtbl.replace latest_chunk_by_id scanned.name.hash scanned)
+          Hashtbl.add chunk_copies_by_id scanned.name.hash scanned)
       !chunk_records;
-    let pack_by_id = Hashtbl.create 64 in
+    let pack_copies = Hashtbl.create 64 in
     List.iter
       (fun (scanned : scanned_attachment) ->
-        let pack_id = scanned.name.hash in
-        let replace =
-          match Hashtbl.find_opt pack_by_id pack_id with
-          | None -> true
-          | Some (old : scanned_attachment) ->
-              let by_sequence =
-                Int.compare scanned.name.sequence old.name.sequence
-              in
-              if by_sequence <> 0 then by_sequence > 0
-              else
-                compare_message_id scanned.message.message_id
-                  old.message.message_id
-                >= 0
-        in
-        if replace then Hashtbl.replace pack_by_id pack_id scanned)
+        Hashtbl.add pack_copies scanned.name.hash scanned)
       !pack_records;
+    let newer_chunk (scanned : scanned_attachment) (old : scanned_attachment) =
+      compare_message_id scanned.message.message_id old.message.message_id
+      >= 0
+    in
+    let newer_pack (scanned : scanned_attachment) (old : scanned_attachment) =
+      let by_sequence = Int.compare scanned.name.sequence old.name.sequence in
+      if by_sequence <> 0 then by_sequence > 0 else newer_chunk scanned old
+    in
+    let latest newer copies =
+      List.fold_left
+        (fun acc scanned ->
+          match acc with
+          | Some old when not (newer scanned old) -> acc
+          | _ -> Some scanned)
+        None copies
+    in
+    let select_copy newer ~primary_channel ~replica_index copies =
+      let in_primary (scanned : scanned_attachment) =
+        scanned.location.channel_id = primary_channel
+      in
+      if replica_index = 0 then
+        match latest newer (List.filter in_primary copies) with
+        | Some _ as found -> found
+        | None -> latest newer copies
+      else
+        latest newer
+          (List.filter (fun scanned -> not (in_primary scanned)) copies)
+    in
+    let pack_by_id = Hashtbl.create 64 in
+    Hashtbl.iter
+      (fun pack_id _ ->
+        if not (Hashtbl.mem pack_by_id pack_id) then
+          match latest newer_pack (Hashtbl.find_all pack_copies pack_id) with
+          | Some scanned -> Hashtbl.replace pack_by_id pack_id scanned
+          | None -> ())
+      pack_copies;
+    let primary_pack_by_id = Hashtbl.create 64 in
     let manifest_by_object = Hashtbl.create 64 in
     List.iter
       (fun (scanned : scanned_manifest) ->
@@ -1475,18 +1662,29 @@ module Make (B : Blob_store.S) = struct
                   in
                   List.iter
                     (fun (manifest_location : Manifest.location) ->
-                      let location_volume_id =
+                      let copy_index = manifest_location.replica_index in
+                      let primary_channel =
+                        match manifest.volume with
+                        | Some volume when volume.channel_id <> "" ->
+                            volume.channel_id
+                        | _ -> scanned.manifest_message.channel_id
+                      in
+                      let location_volume_id channel_id =
                         if
                           manifest_location.volume_id <> ""
                           && Catalog.get_volume t.catalog
                                manifest_location.volume_id
                              <> None
                         then manifest_location.volume_id
-                        else volume.id
+                        else (volume_for_channel channel_id).id
                       in
                       match manifest_location.pack_id with
                       | Some pack_id -> (
-                          match Hashtbl.find_opt pack_by_id pack_id with
+                          match
+                            select_copy newer_pack ~primary_channel
+                              ~replica_index:copy_index
+                              (Hashtbl.find_all pack_copies pack_id)
+                          with
                           | None ->
                               errors :=
                                 ("missing pack " ^ pack_id ^ " for chunk "
@@ -1500,12 +1698,17 @@ module Make (B : Blob_store.S) = struct
                               let frame_length = manifest_location.frame_length in
                               resolved :=
                                 (encoded, frame_offset, frame_length) :: !resolved;
-                              Hashtbl.replace pack_members (pack_id, entry.id)
-                                (frame_offset, frame_length);
+                              if copy_index = 0 then begin
+                                Hashtbl.replace primary_pack_by_id pack_id pack;
+                                Hashtbl.replace pack_members (pack_id, entry.id)
+                                  (frame_offset, frame_length)
+                              end;
                               Catalog.upsert_location t.catalog
                                 {
                                   Catalog.chunk_id = entry.id;
-                                  volume_id = location_volume_id;
+                                  volume_id =
+                                    location_volume_id
+                                      pack.location.channel_id;
                                   channel_id = pack.location.channel_id;
                                   message_id = pack.location.message_id;
                                   attachment_id = encoded;
@@ -1521,22 +1724,25 @@ module Make (B : Blob_store.S) = struct
                               incr locations_written)
                       | None ->
                           let chosen =
+                            let select =
+                              select_copy newer_chunk ~primary_channel
+                                ~replica_index:copy_index
+                            in
                             let by_name =
                               if manifest_location.blob_name <> "" then
-                                match
-                                  Hashtbl.find_opt chunks_by_filename
-                                    manifest_location.blob_name
-                                with
-                                | Some scanned
-                                  when scanned.name.hash = entry.id ->
-                                    Some scanned
-                                | _ -> None
+                                Hashtbl.find_all chunk_copies_by_name
+                                  manifest_location.blob_name
+                                |> List.filter
+                                     (fun (copy : scanned_attachment) ->
+                                       copy.name.hash = entry.id)
+                                |> select
                               else None
                             in
                             match by_name with
                             | Some _ as found -> found
                             | None ->
-                                Hashtbl.find_opt latest_chunk_by_id entry.id
+                                select
+                                  (Hashtbl.find_all chunk_copies_by_id entry.id)
                           in
                           (match chosen with
                           | None ->
@@ -1562,7 +1768,9 @@ module Make (B : Blob_store.S) = struct
                               Catalog.upsert_location t.catalog
                                 {
                                   Catalog.chunk_id = entry.id;
-                                  volume_id = location_volume_id;
+                                  volume_id =
+                                    location_volume_id
+                                      scanned.location.channel_id;
                                   channel_id = scanned.location.channel_id;
                                   message_id = scanned.location.message_id;
                                   attachment_id = encoded;
@@ -1689,7 +1897,12 @@ module Make (B : Blob_store.S) = struct
                        else String.compare cid_a cid_b)
               in
               if members <> [] then
-                match Hashtbl.find_opt pack_by_id pack_id with
+                let pack =
+                  match Hashtbl.find_opt primary_pack_by_id pack_id with
+                  | Some _ as found -> found
+                  | None -> Hashtbl.find_opt pack_by_id pack_id
+                in
+                match pack with
                 | None ->
                     errors :=
                       ("missing pack attachment for " ^ pack_id) :: !errors

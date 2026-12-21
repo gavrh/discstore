@@ -86,7 +86,24 @@ let create_discord ?sw ?net ?clock (config : Config.t) =
             Discord_backend.delete_locations_result discord ~locations:encoded);
       }
     in
-    let store = Discord_store.create_with ~remote config discord in
+    let replica =
+      if not config.replication_enabled then None
+      else
+        Some
+          {
+            Store.replica_channels = Config.replica_channels config;
+            replica_guild_id = Config.replica_guild_id config;
+            replica_put =
+              (fun ~channel_id ~name ~data ->
+                match
+                  Discord_backend.put_to_channel_result discord ~channel_id
+                    ~name ~data
+                with
+                | Ok location -> Ok location
+                | Error error -> Error (Discord_backend.error_to_string error));
+          }
+    in
+    let store = Discord_store.create_with ~remote ?replica config discord in
     Backend.pack ~on_close:(fun () -> Catalog.close adapter_catalog)
       (module Discord_store : Backend.S with type t = Discord_store.t)
       store
@@ -96,6 +113,8 @@ let create_discord ?sw ?net ?clock (config : Config.t) =
 
 let create ?sw ?net ?clock (config : Config.t) =
   match config.Config.backend with
+  | "local" when config.Config.replication_enabled ->
+      raise (Config.Error "replication_enabled requires the discord backend")
   | "local" -> Backend.create_local config
   | "discord" -> create_discord ?sw ?net ?clock config
   | backend ->

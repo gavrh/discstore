@@ -56,3 +56,19 @@
  (name fake_discord_server)
  (modules fake_discord_server)
  (libraries fake_discord_support eio eio_main))
+
+(test
+ (name test_replication)
+ (modules test_replication)
+ (libraries
+  discstore
+  discstore_discord
+  discord
+  fake_discord_support
+  cohttp-eio
+  http
+  eio
+  eio_main
+  uri
+  yojson
+  unix))

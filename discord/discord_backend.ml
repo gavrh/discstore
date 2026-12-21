@@ -356,7 +356,9 @@ let record_retry error =
     ~help:"Discord requests retried after a transient error"
     "discstore_discord_retries_total"
 
-let call_once t runtime ~channel_id ~meth ~path f =
+let call_once ?(mark_unhealthy_on_auth = true) t runtime ~channel_id ~meth
+    ~path f =
+
   if not t.healthy then
     Error
       (Unhealthy
@@ -373,7 +375,7 @@ let call_once t runtime ~channel_id ~meth ~path f =
             let error = classify_rest_error error in
             match error with
             | Unauthorized { status } ->
-                mark_unhealthy t ~status;
+                if mark_unhealthy_on_auth then mark_unhealthy t ~status;
                 Error error
             | _ -> Error error))
 
@@ -510,7 +512,7 @@ let locations_of_message t ~channel_id ~items message =
       Url_cache.put_message t.cache ~channel_id ~message_id entries;
       Ok locations
 
-let rec upload_items t runtime items =
+let rec upload_items ?channel_id:fixed_channel_id t runtime items =
   let check_quarantine () =
     List.find_map
       (fun (name, _) ->
@@ -524,9 +526,10 @@ let rec upload_items t runtime items =
   | None ->
       let path_for channel_id = "/channels/" ^ channel_id ^ "/messages" in
       let select_upload_channel () =
-        match t.resolve_channel with
-        | Some resolve -> resolve ()
-        | None ->
+        match (fixed_channel_id, t.resolve_channel) with
+        | Some channel_id, _ -> Ok channel_id
+        | None, Some resolve -> resolve ()
+        | None, None ->
             Ok
               (Rate_scheduler.select_channel runtime.scheduler
                  ~meth:Discord.Rest.Post ~path_for)
@@ -537,7 +540,7 @@ let rec upload_items t runtime items =
         let rec loop acc = function
           | [] -> Ok (List.concat (List.rev acc))
           | group :: rest -> (
-              match upload_items t runtime group with
+              match upload_items ?channel_id:fixed_channel_id t runtime group with
               | Ok locations -> loop (locations :: acc) rest
               | Error error -> Error error)
         in
@@ -552,7 +555,9 @@ let rec upload_items t runtime items =
         let channel = Discord.Channel.create channel_id in
         let path = path_for channel_id in
         match
-          call_once t runtime ~channel_id ~meth:Discord.Rest.Post ~path
+          call_once
+            ~mark_unhealthy_on_auth:(fixed_channel_id = None)
+            t runtime ~channel_id ~meth:Discord.Rest.Post ~path
             (fun () ->
               Discord.Message.send_files runtime.rest channel ~nonce uploads)
         with
@@ -635,6 +640,18 @@ let put t ~name ~data =
   match put_result t ~name ~data with
   | Ok location -> Ok location
   | Error error -> Error (error_to_string error)
+
+let put_to_channel_result t ~channel_id ~name ~data =
+  if name = "" || String.contains name '/' then
+    Error (Protocol "invalid blob name")
+  else if String.contains name '\r' || String.contains name '\n' then
+    Error (Protocol "invalid blob name")
+  else
+    with_runtime t (fun runtime ->
+        match upload_items ~channel_id t runtime [ (name, data) ] with
+        | Ok [ location ] -> Ok location
+        | Ok _ -> Error (Protocol "single upload returned wrong location count")
+        | Error error -> Error error)
 
 let create_batch t =
   { size_limit = t.batch_size; pending = []; completed = []; results = None }

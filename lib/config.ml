@@ -32,6 +32,9 @@ type t = {
   maintenance_gc_interval : float;
   maintenance_thumbs_interval : float;
   maintenance_thumbs_limit : int;
+  replication_enabled : bool;
+  replica_channel_id : string option;
+  replica_guild_id : string option;
 }
 
 let master_key_env = "DISCSTORE_MASTER_KEY"
@@ -84,7 +87,20 @@ let default ?(data_dir = "") ?(master_key = "") () =
     maintenance_gc_interval = 0.0;
     maintenance_thumbs_interval = 0.0;
     maintenance_thumbs_limit = default_maintenance_thumbs_limit;
+    replication_enabled = false;
+    replica_channel_id = None;
+    replica_guild_id = None;
   }
+
+let replica_channels config =
+  match config.replica_channel_id with
+  | Some channel_id -> [ channel_id ]
+  | None -> config.discord_channels
+
+let replica_guild_id config =
+  match config.replica_guild_id with
+  | Some guild_id -> guild_id
+  | None -> config.discord_guild_id
 
 let int_member name json default =
   match Yojson.Basic.Util.member name json with
@@ -263,4 +279,16 @@ let load path =
          raise
            (Error "config field maintenance_thumbs_limit must be non-negative");
        value);
+    replication_enabled = bool_member "replication_enabled" json false;
+    replica_channel_id = string_member_opt "replica_channel_id" json;
+    replica_guild_id = string_member_opt "replica_guild_id" json;
   }
+  |> fun config ->
+  if
+    config.replication_enabled
+    && List.for_all (fun channel -> channel = "") (replica_channels config)
+  then
+    raise
+      (Error
+         "replication_enabled requires replica_channel_id or discord_channels");
+  config
