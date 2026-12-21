@@ -147,7 +147,7 @@ module Make (B : Blob_store.S) = struct
           hash = chunk.Catalog.id;
           sequence = ordinal;
           codec = filename_codec chunk.codec;
-          flags = 0;
+          flags = chunk.flags;
         }
     in
     let intent =
@@ -467,6 +467,78 @@ module Make (B : Blob_store.S) = struct
           };
     }
 
+  let preview_chunk_flag = 1
+
+  let put_preview t ~object_id data =
+    if data = "" then raise (Error "cannot store empty preview chunk");
+    let volume =
+      match Catalog.pick_volume t.catalog with
+      | Some v -> v
+      | None -> raise (Error "no volume configured; run 'volume add' first")
+    in
+    let id = Crypto.chunk_id data in
+    match Catalog.get_chunk t.catalog id with
+    | Some chunk when Catalog.has_present_location t.catalog id -> chunk
+    | existing ->
+        (match existing with
+        | Some _ ->
+            Catalog.with_tx t.catalog (fun () ->
+                List.iter
+                  (fun (loc : Catalog.location) ->
+                    if loc.pack_id = None then
+                      Catalog.update_volume_used t.catalog ~id:loc.volume_id
+                        ~delta:(-loc.frame_length))
+                  (Catalog.get_locations t.catalog id);
+                let packs =
+                  Catalog.packs_for_chunk t.catalog id |> List.sort_uniq compare
+                in
+                List.iter
+                  (fun pid ->
+                    Catalog.delete_pack_member t.catalog ~pack_id:pid
+                      ~chunk_id:id;
+                    match Catalog.get_pack_members t.catalog pid with
+                    | [] -> (
+                        match Catalog.get_pack t.catalog pid with
+                        | Some pack ->
+                            Catalog.update_volume_used t.catalog
+                              ~id:pack.volume_id ~delta:(-pack.blob_size);
+                            Catalog.delete_pack t.catalog pid
+                        | None -> ())
+                    | members ->
+                        Catalog.update_pack_counts t.catalog ~pack_id:pid
+                          ~member_count:(List.length members)
+                          ~total_bytes:(Catalog.pack_live_bytes t.catalog pid))
+                  packs;
+                Catalog.delete_locations_for_chunk t.catalog id;
+                Catalog.delete_chunk t.catalog id)
+        | None -> ());
+        let now = Catalog.now () in
+        let file_key = Crypto.generate_key () in
+        let wrapped_file_key =
+          Crypto.wrap_key ~master_key:t.master_key ~key:file_key
+        in
+        let codec = Codec.choose ~level:t.config.zstd_level data in
+        let sealed =
+          Crypto.seal ~key:file_key ~codec ~flags:preview_chunk_flag
+            ~level:t.config.zstd_level data
+        in
+        let chunk : Catalog.chunk =
+          {
+            Catalog.id;
+            plaintext_size = String.length data;
+            stored_size = String.length sealed.container;
+            codec;
+            nonce = sealed.nonce;
+            key_ref = wrapped_file_key;
+            flags = preview_chunk_flag;
+            container_version = Crypto.format_version;
+            created_at = now;
+          }
+        in
+        store_standalone t ~volume ~object_id ~ordinal:0 ~chunk
+          ~container:sealed.container ~now;
+        chunk
+
   let put t ~name data =
     let volume =
       match Catalog.pick_volume t.catalog with
@@ -569,7 +641,20 @@ module Make (B : Blob_store.S) = struct
                Catalog.delete_intent t.catalog intent.id)
      with exn -> (
        match exn with Catalog.Error e -> raise (Error e) | _ -> raise exn));
-    object_info
+    let preview_ref =
+      try
+        match Thumbnail.encode t.config ~name data with
+        | Thumbnail.Encoded preview ->
+            let chunk = put_preview t ~object_id preview in
+            (try
+               Catalog.set_preview_ref t.catalog ~object_id
+                 ~preview_ref:(Some chunk.id);
+               Some chunk.id
+             with _ -> None)
+        | Thumbnail.Skipped _ | Thumbnail.Failed _ -> None
+      with _ -> None
+    in
+    { object_info with preview_ref }
 
   let read_at_location t (chunk : Catalog.chunk) (loc : Catalog.location) =
     match B.get t.blob ~location:loc.attachment_id with
@@ -666,6 +751,18 @@ module Make (B : Blob_store.S) = struct
         match read_at_location t chunk loc with
         | Result.Ok plaintext -> plaintext
         | Result.Error e -> raise (Error e))
+
+  let get_preview t object_id =
+    match Catalog.get_object t.catalog object_id with
+    | None -> None
+    | Some obj -> (
+        match obj.preview_ref with
+        | None -> None
+        | Some chunk_id -> (
+            match Catalog.get_chunk t.catalog chunk_id with
+            | None -> None
+            | Some chunk -> (
+                try Some (read_chunk t chunk) with _ -> None)))
 
   let get t id =
     let obj =

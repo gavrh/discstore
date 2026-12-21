@@ -14,7 +14,8 @@ let usage () =
     \  scrub [--checksum]\n\
     \  repair\n\
     \  rebuild [--channel ID]...\n\
-    \  gc [--grace SECONDS]";
+    \  gc [--grace SECONDS]\n\
+    \  thumbs [--limit N]";
   exit 2
 
 let split_config args =
@@ -284,6 +285,37 @@ let cmd_gc store args =
         report.blobs_removed report.packs_removed report.messages_removed
   | _ -> usage ()
 
+let cmd_thumbs store args =
+  match parse_options [ "--limit" ] args with
+  | opts, [] ->
+      let limit =
+        match int_option opts "--limit" with
+        | None -> None
+        | Some n when n > 0 -> Some n
+        | Some _ ->
+            prerr_endline "error: --limit must be positive";
+            exit 2
+      in
+      let config = Backend.config store in
+      if not config.Config.thumbnails_enabled then
+        print_endline "thumbnails disabled"
+      else
+        let report = Preview.run ?limit config store in
+        List.iter
+          (fun (entry : Preview.entry) ->
+            let result =
+              match entry.outcome with
+              | Preview.Generated _ -> "generated"
+              | Preview.Skipped reason -> "skipped: " ^ reason
+              | Preview.Failed reason -> "failed: " ^ reason
+            in
+            Printf.printf "%s\t%s\t%s\n" entry.id entry.name result)
+          report.entries;
+        Printf.printf "thumbs: %d generated, %d skipped, %d failed\n"
+          report.generated report.skipped report.failed;
+        if report.failed > 0 then exit 1
+  | _ -> usage ()
+
 let () =
   try
     let config_path, args = split_config (Array.to_list Sys.argv |> List.tl) in
@@ -314,6 +346,7 @@ let () =
     | "repair" :: rest -> run (fun store -> cmd_repair store rest)
     | "rebuild" :: rest -> run (fun store -> cmd_rebuild store rest)
     | "gc" :: rest -> run (fun store -> cmd_gc store rest)
+    | "thumbs" :: rest -> run (fun store -> cmd_thumbs store rest)
     | _ -> usage ()
   with
   | Config.Error msg | Store.Error msg | Catalog.Error msg ->
