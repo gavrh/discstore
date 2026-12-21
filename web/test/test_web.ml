@@ -4,12 +4,14 @@ open Discstore_web
 let failures = ref []
 let tests_run = ref 0
 let fail name msg = failures := (name ^ ": " ^ msg) :: !failures
-
 let check name condition msg = if not condition then fail name msg
 
 let check_equal name a b =
   if a <> b then
-    fail name (Printf.sprintf "expected %S, got %S" (String.sub b 0 (min 120 (String.length b))) (String.sub a 0 (min 120 (String.length a))))
+    fail name
+      (Printf.sprintf "expected %S, got %S"
+         (String.sub b 0 (min 120 (String.length b)))
+         (String.sub a 0 (min 120 (String.length a))))
 
 let run name f =
   incr tests_run;
@@ -115,9 +117,7 @@ let parse_response raw =
 let header resp name = List.assoc_opt (lowercase name) resp.headers
 
 let build_request meth path headers body =
-  let has name =
-    List.exists (fun (k, _) -> lowercase k = name) headers
-  in
+  let has name = List.exists (fun (k, _) -> lowercase k = name) headers in
   let headers =
     if has "host" then headers else ("Host", "127.0.0.1") :: headers
   in
@@ -138,7 +138,6 @@ let build_request meth path headers body =
   Buffer.contents buffer
 
 let json_body fields = Yojson.Basic.to_string (`Assoc fields)
-
 let json_member json name = Yojson.Basic.Util.member name json
 
 let json_string json name =
@@ -172,7 +171,8 @@ type requester =
   response
 
 let login (request : requester) username password =
-  request ~headers:[ ("Content-Type", "application/json") ]
+  request
+    ~headers:[ ("Content-Type", "application/json") ]
     ~body:
       (json_body
          [ ("username", `String username); ("password", `String password) ])
@@ -190,8 +190,7 @@ let () =
   let request env port ?(headers = []) ?(body = "") meth path () =
     Eio.Switch.run @@ fun sw ->
     let flow =
-      Eio.Net.connect ~sw env#net
-        (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
     in
     Eio.Flow.copy_string (build_request meth path headers body) flow;
     Eio.Flow.shutdown flow `Send;
@@ -201,12 +200,10 @@ let () =
   let raw_partial env port meth path headers full_len body =
     Eio.Switch.run @@ fun sw ->
     let flow =
-      Eio.Net.connect ~sw env#net
-        (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
     in
     let headers =
-      ("Host", "127.0.0.1")
-      :: ("Connection", "close")
+      ("Host", "127.0.0.1") :: ("Connection", "close")
       :: ("Content-Length", string_of_int full_len)
       :: headers
     in
@@ -224,7 +221,9 @@ let () =
     Fun.protect
       ~finally:(fun () -> remove_tree dir)
       (fun () ->
-        let base = Config.default ~data_dir:dir ~master_key:(master_key ()) () in
+        let base =
+          Config.default ~data_dir:dir ~master_key:(master_key ()) ()
+        in
         let config =
           {
             base with
@@ -271,17 +270,19 @@ let () =
     check "password bcrypt prefix" (starts_with ~prefix:"$2b$12$" hash) hash;
     check "password length" (String.length hash = 60) "length";
     check "password verify" (Password.verify ~hash "secret") "verify failed";
-    check "password wrong" (not (Password.verify ~hash "other")) "wrong accepted";
+    check "password wrong"
+      (not (Password.verify ~hash "other"))
+      "wrong accepted";
     check "password needs_rehash false"
       (not (Password.needs_rehash hash))
       "fresh hash needs rehash";
     check "password needs_rehash cost"
-      (Password.needs_rehash "$2b$10$abcdefghijklmnopqrstuu_byCG3zY1GIXMyxfivm.ClDiInHzxjiq")
+      (Password.needs_rehash
+         "$2b$10$abcdefghijklmnopqrstuu_byCG3zY1GIXMyxfivm.ClDiInHzxjiq")
       "old cost should need rehash";
     check "password known vector"
       (Password.verify
-         ~hash:"$2b$04$abcdefghijklmnopqrstuubyCG3zY1GIXMyxfivm.ClDiInHzxjiq"
-         "")
+         ~hash:"$2b$04$abcdefghijklmnopqrstuubyCG3zY1GIXMyxfivm.ClDiInHzxjiq" "")
       "known bcrypt vector failed";
     check "password needs_rehash old"
       (Password.needs_rehash
@@ -292,7 +293,8 @@ let () =
     let reply : Api.reply =
       Api.store_error_reply (Store.Error "/secret/path sqlite failed")
     in
-    check "internal error status" (reply.status = `Internal_server_error)
+    check "internal error status"
+      (reply.status = `Internal_server_error)
       "expected internal server error";
     check "internal error generic"
       (reply.body = "{\"error\":\"internal server error\"}")
@@ -322,7 +324,8 @@ let () =
           ("status " ^ string_of_int oversized.status);
         let still_alive = request "GET" "/status" () in
         check_equal "server alive after oversized body"
-          (string_of_int still_alive.status) "200";
+          (string_of_int still_alive.status)
+          "200";
         let logged_in = login request "admin" "admin-pass" in
         check_equal "login status" (string_of_int logged_in.status) "200";
         let json = Yojson.Basic.from_string logged_in.body in
@@ -331,35 +334,47 @@ let () =
         let user = json_member json "user" in
         check_equal "login role" (json_string user "role") "admin";
         let cookie = Option.value ~default:"" (header logged_in "set-cookie") in
-        check "cookie HttpOnly" (starts_with ~prefix:"discstore_session=" cookie && String.contains cookie 'H') cookie;
-        check "cookie HttpOnly exact" (find_substring cookie "HttpOnly" 0 <> None) cookie;
-        check "cookie SameSite Lax" (find_substring cookie "SameSite=Lax" 0 <> None) cookie;
+        check "cookie HttpOnly"
+          (starts_with ~prefix:"discstore_session=" cookie
+          && String.contains cookie 'H')
+          cookie;
+        check "cookie HttpOnly exact"
+          (find_substring cookie "HttpOnly" 0 <> None)
+          cookie;
+        check "cookie SameSite Lax"
+          (find_substring cookie "SameSite=Lax" 0 <> None)
+          cookie;
         check "cookie Path" (find_substring cookie "Path=/" 0 <> None) cookie;
-        check "cookie not secure" (find_substring cookie "Secure" 0 = None) cookie;
+        check "cookie not secure"
+          (find_substring cookie "Secure" 0 = None)
+          cookie;
         let anonymous = request "GET" "/objects" () in
         check "objects require auth" (anonymous.status = 401)
           ("status " ^ string_of_int anonymous.status);
         let authed = request ~headers:(bearer token) "GET" "/objects" () in
         check_equal "bearer session" (string_of_int authed.status) "200";
         let by_cookie =
-          request ~headers:[ ("Cookie", "discstore_session=" ^ token) ]
+          request
+            ~headers:[ ("Cookie", "discstore_session=" ^ token) ]
             "GET" "/objects" ()
         in
         check_equal "cookie session" (string_of_int by_cookie.status) "200";
         let status = request "GET" "/status" () in
         check_equal "status ok" (string_of_int status.status) "200";
-        let logged_out =
-          request ~headers:(bearer token) "POST" "/logout" ()
-        in
+        let logged_out = request ~headers:(bearer token) "POST" "/logout" () in
         check_equal "logout status" (string_of_int logged_out.status) "204";
-        let after_logout = request ~headers:(bearer token) "GET" "/objects" () in
-        check "logged out token rejected" (after_logout.status = 401)
+        let after_logout =
+          request ~headers:(bearer token) "GET" "/objects" ()
+        in
+        check "logged out token rejected"
+          (after_logout.status = 401)
           ("status " ^ string_of_int after_logout.status);
         let registered =
           json_request request "POST" "/register"
             [ ("username", `String "newuser"); ("password", `String "newpass") ]
         in
-        check "closed registration" (registered.status >= 400 && registered.status < 500)
+        check "closed registration"
+          (registered.status >= 400 && registered.status < 500)
           ("status " ^ string_of_int registered.status);
         let new_login = login request "newuser" "newpass" in
         check "closed registration no login" (new_login.status = 401)
@@ -372,7 +387,8 @@ let () =
         let admin_token = json_string admin_json "token" in
         let admin_id = json_string (json_member admin_json "user") "id" in
         let created =
-          json_request request ~headers:(bearer admin_token) "POST" "/admin/users"
+          json_request request ~headers:(bearer admin_token) "POST"
+            "/admin/users"
             [
               ("username", `String "alice");
               ("password", `String "alice-pass");
@@ -387,7 +403,8 @@ let () =
           (json_member alice_json "password_hash" = `Null)
           "password hash leaked";
         let duplicate =
-          json_request request ~headers:(bearer admin_token) "POST" "/admin/users"
+          json_request request ~headers:(bearer admin_token) "POST"
+            "/admin/users"
             [ ("username", `String "alice"); ("password", `String "x") ]
         in
         check "duplicate user conflict" (duplicate.status = 409)
@@ -409,7 +426,8 @@ let () =
         let forbidden_users =
           request ~headers:(bearer alice_token) "GET" "/admin/users" ()
         in
-        check "normal user admin users forbidden" (forbidden_users.status = 403)
+        check "normal user admin users forbidden"
+          (forbidden_users.status = 403)
           ("status " ^ string_of_int forbidden_users.status);
         let forbidden_create =
           request
@@ -420,7 +438,8 @@ let () =
                  [ ("username", `String "bob"); ("password", `String "bob") ])
             "POST" "/admin/users" ()
         in
-        check "normal user create forbidden" (forbidden_create.status = 403)
+        check "normal user create forbidden"
+          (forbidden_create.status = 403)
           ("status " ^ string_of_int forbidden_create.status);
         let forbidden_usage =
           request ~headers:(bearer alice_token) "GET" "/admin/usage" ()
@@ -431,7 +450,8 @@ let () =
         let forbidden_keys =
           request ~headers:(bearer alice_token) "GET" "/admin/keys" ()
         in
-        check "normal user admin keys forbidden" (forbidden_keys.status = 403)
+        check "normal user admin keys forbidden"
+          (forbidden_keys.status = 403)
           ("status " ^ string_of_int forbidden_keys.status);
         let forbidden_key_create =
           request
@@ -444,7 +464,8 @@ let () =
           (forbidden_key_create.status = 403)
           ("status " ^ string_of_int forbidden_key_create.status);
         let key_created =
-          json_request request ~headers:(bearer admin_token) "POST" "/admin/keys"
+          json_request request ~headers:(bearer admin_token) "POST"
+            "/admin/keys"
             [ ("user_id", `String alice_id); ("label", `String "cli") ]
         in
         check_equal "create key" (string_of_int key_created.status) "201";
@@ -452,7 +473,9 @@ let () =
         let raw_key = json_string key_json "key" in
         let key_id = json_string key_json "id" in
         check "raw key prefix" (starts_with ~prefix:"dsk_" raw_key) raw_key;
-        check "key no hash" (json_member key_json "key_hash" = `Null) "hash leaked";
+        check "key no hash"
+          (json_member key_json "key_hash" = `Null)
+          "hash leaked";
         check "key label" (json_string key_json "label" = "cli") "label";
         let key_objects =
           request ~headers:(bearer raw_key) "GET" "/objects" ()
@@ -464,12 +487,14 @@ let () =
         check_equal "list keys" (string_of_int keys.status) "200";
         let keys_json = Yojson.Basic.from_string keys.body in
         check "listed key has no hash"
-          (List.for_all (fun k -> json_member k "key_hash" = `Null)
+          (List.for_all
+             (fun k -> json_member k "key_hash" = `Null)
              (json_list keys_json "keys"))
           "key hash leaked";
         let revoked =
           request ~headers:(bearer admin_token) "POST"
-            ("/admin/keys/" ^ key_id ^ "/revoke") ()
+            ("/admin/keys/" ^ key_id ^ "/revoke")
+            ()
         in
         check_equal "revoke key" (string_of_int revoked.status) "200";
         let revoked_json = Yojson.Basic.from_string revoked.body in
@@ -477,11 +502,13 @@ let () =
         let after_revoke =
           request ~headers:(bearer raw_key) "GET" "/objects" ()
         in
-        check "revoked key rejected" (after_revoke.status = 401)
+        check "revoked key rejected"
+          (after_revoke.status = 401)
           ("status " ^ string_of_int after_revoke.status);
         let deleted =
           request ~headers:(bearer admin_token) "DELETE"
-            ("/admin/users/" ^ alice_id) ()
+            ("/admin/users/" ^ alice_id)
+            ()
         in
         check_equal "delete user" (string_of_int deleted.status) "204";
         let alice_after = login request "alice" "alice-pass" in
@@ -524,7 +551,8 @@ let () =
           (Crypto.blake2b_256 "hello world");
         let multipart_body =
           "--bnd\r\n\
-           Content-Disposition: form-data; name=\"file\"; filename=\"multi.txt\"\r\n\
+           Content-Disposition: form-data; name=\"file\"; \
+           filename=\"multi.txt\"\r\n\
            Content-Type: text/plain\r\n\
            \r\n\
            multipart bytes\r\n\
@@ -535,8 +563,7 @@ let () =
             ~headers:
               (bearer admin_token
               @ [ ("Content-Type", "multipart/form-data; boundary=bnd") ])
-            ~body:multipart_body "POST"
-            ("/objects?name=query-ignored") ()
+            ~body:multipart_body "POST" "/objects?name=query-ignored" ()
         in
         check_equal "upload multipart" (string_of_int multipart.status) "201";
         let multipart_obj = Yojson.Basic.from_string multipart.body in
@@ -546,12 +573,13 @@ let () =
         let multipart_id = json_string multipart_obj "id" in
         let downloaded =
           request ~headers:(bearer admin_token) "GET"
-            ("/objects/" ^ multipart_id ^ "/content") ()
+            ("/objects/" ^ multipart_id ^ "/content")
+            ()
         in
         check_equal "download multipart status"
-          (string_of_int downloaded.status) "200";
-        check_equal "download multipart bytes" downloaded.body
-          "multipart bytes";
+          (string_of_int downloaded.status)
+          "200";
+        check_equal "download multipart bytes" downloaded.body "multipart bytes";
         let page0 =
           request ~headers:(bearer admin_token) "GET"
             "/objects?limit=1&offset=0" ()
@@ -570,14 +598,15 @@ let () =
         let page1_objects = json_list page1_json "objects" in
         check "pagination distinct"
           (json_string (List.hd page0_objects) "id"
-           <> json_string (List.hd page1_objects) "id")
+          <> json_string (List.hd page1_objects) "id")
           "pages overlap";
         let metadata =
           request ~headers:(bearer admin_token) "GET" ("/objects/" ^ id) ()
         in
         check_equal "metadata status" (string_of_int metadata.status) "200";
         let metadata_json = Yojson.Basic.from_string metadata.body in
-        check_equal "metadata name" (json_string metadata_json "name")
+        check_equal "metadata name"
+          (json_string metadata_json "name")
           "hello.txt";
         check "metadata no wrapped key"
           (json_member metadata_json "wrapped_key" = `Null)
@@ -587,14 +616,15 @@ let () =
           "no chunks";
         let content =
           request ~headers:(bearer admin_token) "GET"
-            ("/objects/" ^ id ^ "/content") ()
+            ("/objects/" ^ id ^ "/content")
+            ()
         in
         check_equal "content status" (string_of_int content.status) "200";
         check_equal "content bytes" content.body "hello world";
         check "no redirect" (header content "location" = None) "redirected";
         check "download content type"
           (Option.value ~default:"" (header content "content-type")
-           = "application/octet-stream")
+          = "application/octet-stream")
           "content type";
         let blob_dir = (Api.store api |> Store.Local.config).blob_dir in
         let moved = blob_dir ^ ".moved" in
@@ -609,8 +639,7 @@ let () =
               (string_of_int catalog_only.status)
               "200";
             let meta_only =
-              request ~headers:(bearer admin_token) "GET"
-                ("/objects/" ^ id) ()
+              request ~headers:(bearer admin_token) "GET" ("/objects/" ^ id) ()
             in
             check_equal "metadata without blobs"
               (string_of_int meta_only.status)
@@ -622,20 +651,22 @@ let () =
         let after_delete =
           request ~headers:(bearer admin_token) "GET" ("/objects/" ^ id) ()
         in
-        check "metadata gone" (after_delete.status = 404)
+        check "metadata gone"
+          (after_delete.status = 404)
           ("status " ^ string_of_int after_delete.status);
         let content_gone =
           request ~headers:(bearer admin_token) "GET"
-            ("/objects/" ^ id ^ "/content") ()
+            ("/objects/" ^ id ^ "/content")
+            ()
         in
-        check "content gone" (content_gone.status = 404)
+        check "content gone"
+          (content_gone.status = 404)
           ("status " ^ string_of_int content_gone.status);
         let list_after =
           request ~headers:(bearer admin_token) "GET" "/objects" ()
         in
         let list_after_json = Yojson.Basic.from_string list_after.body in
-        check "list after delete" (json_int list_after_json "total" = 1)
-          "total")
+        check "list after delete" (json_int list_after_json "total" = 1) "total")
   in
   let test_upload_sessions () =
     with_server "sessions" (fun request port _api ->
@@ -645,7 +676,8 @@ let () =
         in
         let created =
           json_request request ~headers:(bearer admin_token) "POST"
-            "/upload-sessions" [ ("name", `String "resume.bin") ]
+            "/upload-sessions"
+            [ ("name", `String "resume.bin") ]
         in
         check_equal "create upload session" (string_of_int created.status) "201";
         let session_json = Yojson.Basic.from_string created.body in
@@ -662,7 +694,8 @@ let () =
               (bearer admin_token
               @ [ ("Content-Type", "application/octet-stream") ])
             ~body:part1 "PUT"
-            ("/upload-sessions/" ^ session_id ^ "?offset=0") ()
+            ("/upload-sessions/" ^ session_id ^ "?offset=0")
+            ()
         in
         check_equal "upload part1" (string_of_int put1.status) "200";
         let put1_json = Yojson.Basic.from_string put1.body in
@@ -671,27 +704,28 @@ let () =
           "ack offset";
         raw_partial env port "PUT"
           ("/upload-sessions/" ^ session_id ^ "?offset=40000")
-          (bearer admin_token
-          @ [ ("Content-Type", "application/octet-stream") ])
-          (String.length part2)
-          (String.sub part2 0 128);
+          (bearer admin_token @ [ ("Content-Type", "application/octet-stream") ])
+          (String.length part2) (String.sub part2 0 128);
         Eio.Time.sleep env#clock 0.05;
         let status_after_drop =
           request ~headers:(bearer admin_token) "GET"
-            ("/upload-sessions/" ^ session_id) ()
+            ("/upload-sessions/" ^ session_id)
+            ()
         in
         check_equal "session status after disconnect"
-          (string_of_int status_after_drop.status) "200";
+          (string_of_int status_after_drop.status)
+          "200";
         let status_json = Yojson.Basic.from_string status_after_drop.body in
         check "offset unchanged after disconnect"
           (json_int status_json "acknowledged_offset" = 40_000)
           "offset advanced on disconnect";
         let wrong_offset =
-          request ~headers:(bearer admin_token)
-            ~body:"bad" "PUT"
-            ("/upload-sessions/" ^ session_id ^ "?offset=0") ()
+          request ~headers:(bearer admin_token) ~body:"bad" "PUT"
+            ("/upload-sessions/" ^ session_id ^ "?offset=0")
+            ()
         in
-        check "wrong offset conflict" (wrong_offset.status = 409)
+        check "wrong offset conflict"
+          (wrong_offset.status = 409)
           ("status " ^ string_of_int wrong_offset.status);
         let conflict_json = Yojson.Basic.from_string wrong_offset.body in
         check "conflict reports acknowledged offset"
@@ -699,7 +733,8 @@ let () =
           "conflict offset";
         let put2 =
           request ~headers:(bearer admin_token) ~body:part2 "PUT"
-            ("/upload-sessions/" ^ session_id ^ "?offset=40000") ()
+            ("/upload-sessions/" ^ session_id ^ "?offset=40000")
+            ()
         in
         check_equal "resume upload" (string_of_int put2.status) "200";
         let put2_json = Yojson.Basic.from_string put2.body in
@@ -708,26 +743,31 @@ let () =
           "final offset";
         let complete =
           request ~headers:(bearer admin_token) "POST"
-            ("/upload-sessions/" ^ session_id ^ "/complete") ()
+            ("/upload-sessions/" ^ session_id ^ "/complete")
+            ()
         in
         check_equal "complete upload session"
-          (string_of_int complete.status) "201";
+          (string_of_int complete.status)
+          "201";
         let obj = Yojson.Basic.from_string complete.body in
         check_equal "completed name" (json_string obj "name") "resume.bin";
         check "completed size" (json_int obj "size" = 100_000) "size";
         let obj_id = json_string obj "id" in
         let gone =
           request ~headers:(bearer admin_token) "GET"
-            ("/upload-sessions/" ^ session_id) ()
+            ("/upload-sessions/" ^ session_id)
+            ()
         in
         check "session gone after complete" (gone.status = 404)
           ("status " ^ string_of_int gone.status);
         let downloaded =
           request ~headers:(bearer admin_token) "GET"
-            ("/objects/" ^ obj_id ^ "/content") ()
+            ("/objects/" ^ obj_id ^ "/content")
+            ()
         in
         check_equal "completed download status"
-          (string_of_int downloaded.status) "200";
+          (string_of_int downloaded.status)
+          "200";
         check_equal "completed download bytes" downloaded.body data)
   in
   let test_usage () =
@@ -747,7 +787,9 @@ let () =
         let data = patterned_bytes 250_000 "usage-data-" in
         let uploaded =
           request
-            ~headers:(bearer admin_token @ [ ("Content-Type", "application/octet-stream") ])
+            ~headers:
+              (bearer admin_token
+              @ [ ("Content-Type", "application/octet-stream") ])
             ~body:data "POST" "/objects?name=usage.bin" ()
         in
         check_equal "usage upload" (string_of_int uploaded.status) "201";
@@ -784,6 +826,155 @@ let () =
           (json_int after_json "total_used_bytes" = used)
           "total usage mismatch")
   in
+  let contains s sub = find_substring s sub 0 <> None in
+  let metric_value body name =
+    String.split_on_char '\n' body
+    |> List.find_map (fun line ->
+        let prefix = name ^ " " in
+        if starts_with ~prefix line then
+          float_of_string_opt
+            (String.sub line (String.length prefix)
+               (String.length line - String.length prefix))
+        else None)
+  in
+  let test_metrics_and_logs () =
+    let lines = ref [] in
+    Log.set_sink (fun line -> lines := line :: !lines);
+    Fun.protect ~finally:Log.reset_sink (fun () ->
+        with_server "metrics" (fun request _port _api ->
+            let anonymous = request "GET" "/metrics" () in
+            check_equal "metrics requires auth"
+              (string_of_int anonymous.status)
+              "401";
+            let admin_login = login request "admin" "admin-pass" in
+            let admin_token =
+              json_string (Yojson.Basic.from_string admin_login.body) "token"
+            in
+            let before =
+              request ~headers:(bearer admin_token) "GET" "/metrics" ()
+            in
+            check_equal "metrics status" (string_of_int before.status) "200";
+            check "metrics content type"
+              (match header before "content-type" with
+              | Some value -> starts_with ~prefix:"text/plain" value
+              | None -> false)
+              "content type";
+            List.iter
+              (fun series ->
+                check ("metrics has " ^ series)
+                  (contains before.body series)
+                  before.body)
+              [
+                "# TYPE discstore_objects gauge";
+                "discstore_chunks ";
+                "discstore_locations ";
+                "discstore_stored_bytes ";
+                "discstore_used_bytes_total ";
+                "discstore_volume_healthy{guild=\"guild-test\",volume=\"vol-test\"} \
+                 1";
+                "discstore_volume_used_bytes{";
+                "# TYPE discstore_http_requests_total counter";
+                "discstore_http_requests_total{status=\"401\"}";
+              ];
+            let objects_before =
+              Option.value ~default:(-1.0)
+                (metric_value before.body "discstore_objects")
+            in
+            let uploaded =
+              request
+                ~headers:
+                  (bearer admin_token
+                  @ [ ("Content-Type", "application/octet-stream") ])
+                ~body:(patterned_bytes 10_000 "metrics-")
+                "POST" "/objects?name=metrics.bin&token=secret-query" ()
+            in
+            check_equal "metrics upload" (string_of_int uploaded.status) "201";
+            let after =
+              request ~headers:(bearer admin_token) "GET" "/metrics" ()
+            in
+            let objects_after =
+              Option.value ~default:(-1.0)
+                (metric_value after.body "discstore_objects")
+            in
+            check "metrics objects increment"
+              (objects_after = objects_before +. 1.0)
+              (Printf.sprintf "before=%f after=%f" objects_before objects_after);
+            check "metrics counts 201"
+              (contains after.body
+                 "discstore_http_requests_total{status=\"201\"}")
+              after.body;
+            let request_logs =
+              List.rev !lines
+              |> List.filter_map (fun line ->
+                  match Yojson.Basic.from_string line with
+                  | json when json_string json "event" = "http_request" ->
+                      Some (line, json)
+                  | _ -> None
+                  | exception _ ->
+                      fail "log line is json" line;
+                      None)
+            in
+            check "request logs emitted"
+              (List.length request_logs >= 4)
+              (string_of_int (List.length request_logs));
+            List.iter
+              (fun (line, json) ->
+                check "log has ts" (json_string json "ts" <> "") line;
+                check "log has level" (json_string json "level" = "info") line;
+                check "log has method" (json_string json "method" <> "") line;
+                check "log has status" (json_int json "status" > 0) line;
+                check "log has duration"
+                  (match json_member json "duration_ms" with
+                  | `Float _ | `Int _ -> true
+                  | _ -> false)
+                  line;
+                check "log has no query" (not (contains line "?")) line;
+                check "log has no secrets"
+                  (not
+                     (contains line "secret-query"
+                     || contains line admin_token || contains line "admin-pass"
+                     ))
+                  line)
+              request_logs;
+            check "upload logged"
+              (List.exists
+                 (fun (_, json) ->
+                   json_string json "path" = "/objects"
+                   && json_string json "method" = "POST"
+                   && json_int json "status" = 201)
+                 request_logs)
+              "missing upload log"))
+  in
+  let test_admin_page () =
+    with_server "admin-page" (fun request _port api ->
+        let admin_login = login request "admin" "admin-pass" in
+        let admin_token =
+          json_string (Yojson.Basic.from_string admin_login.body) "token"
+        in
+        Catalog.set_volume_health (Api.catalog api) ~id:"vol-test"
+          ~health:"unhealthy";
+        let page = request ~headers:(bearer admin_token) "GET" "/admin" () in
+        check_equal "admin page status" (string_of_int page.status) "200";
+        check "admin page shows volume"
+          (contains page.body "vol-test")
+          page.body;
+        check "admin page shows unhealthy"
+          (contains page.body "<strong>unhealthy</strong>")
+          page.body;
+        check "admin page shows total" (contains page.body "Total: ") page.body;
+        let metrics =
+          request ~headers:(bearer admin_token) "GET" "/metrics" ()
+        in
+        check "metrics reflect unhealthy"
+          (contains metrics.body
+             "discstore_volume_healthy{guild=\"guild-test\",volume=\"vol-test\"} \
+              0")
+          metrics.body;
+        let anonymous = request "GET" "/admin" () in
+        check "admin page needs login"
+          (anonymous.status = 303 || anonymous.status = 302)
+          (string_of_int anonymous.status))
+  in
   run "password" test_password;
   run "error handling" test_error_handling;
   run "auth" test_auth;
@@ -791,6 +982,8 @@ let () =
   run "objects" test_objects;
   run "upload sessions" test_upload_sessions;
   run "usage" test_usage;
+  run "metrics and logs" test_metrics_and_logs;
+  run "admin page" test_admin_page;
   if !failures = [] then Printf.printf "all %d web tests passed\n" !tests_run
   else begin
     List.rev !failures |> List.iter (fun f -> Printf.eprintf "FAIL: %s\n" f);
