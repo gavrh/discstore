@@ -222,6 +222,95 @@ let test_naming () =
       check "naming flags" (t.flags = 0) "flags"
   | None -> fail "naming" "decode failed"
 
+let test_durability_helpers () =
+  let hash = Crypto.blake2b_256 "manifest" in
+  let manifest_name =
+    Naming.encode
+      { Naming.kind = Naming.Manifest; hash; sequence = 0; codec = "j"; flags = 0 }
+  in
+  (match Naming.decode manifest_name with
+  | Some decoded ->
+      check "naming manifest kind"
+        (decoded.Naming.kind = Naming.Manifest)
+        "manifest kind";
+      check_equal "naming manifest hash" decoded.hash hash
+  | None -> fail "naming manifest" "decode failed");
+  let key = Crypto.generate_key () in
+  let sealed =
+    Crypto.seal ~key ~codec:Codec.Zstd ~flags:3 ~level:3
+      (patterned_bytes 20_000 "header-check-")
+  in
+  (match Crypto.parse_header sealed.container with
+  | Ok header ->
+      check "parse header version" (header.Crypto.version = Crypto.format_version)
+        "version";
+      check "parse header codec" (header.codec = Codec.Zstd) "codec";
+      check "parse header flags" (header.flags = 3) "flags";
+      check "parse header size"
+        (header.plaintext_size = 20_000)
+        "plaintext size";
+      check_equal "parse header nonce" header.nonce sealed.nonce
+  | Error e -> fail "parse header" e);
+  let manifest : Manifest.t =
+    {
+      Manifest.version = 1;
+      object_info =
+        {
+          Manifest.id = "obj-1";
+          owner = "local";
+          name = "file.bin";
+          size = 10;
+          whole_hash = Crypto.blake2b_256 "0123456789";
+          codec_summary = "stored";
+          wrapped_key = "wrapped";
+          created_at = 1.5;
+        };
+      chunks =
+        [
+          {
+            Manifest.id = hash;
+            ordinal = 0;
+            codec = Codec.Stored;
+            sequence = 0;
+            flags = 0;
+            plaintext_size = None;
+            stored_size = None;
+            nonce = None;
+            key_ref = None;
+            container_version = None;
+            locations =
+              [
+                {
+                  Manifest.volume_id = "vol";
+                  replica_index = 0;
+                  pack_id = None;
+                  frame_offset = 0;
+                  frame_length = 0;
+                  blob_name = manifest_name;
+                };
+              ];
+          };
+        ];
+      volume =
+        Some
+          {
+            Manifest.id = "vol";
+            guild_id = "guild";
+            channel_id = "chan";
+            max_file_bytes = 100;
+          };
+    }
+  in
+  let encoded = Manifest.encode manifest in
+  (match Manifest.of_json encoded with
+  | Ok decoded ->
+      check_equal "manifest object id" decoded.object_info.id "obj-1";
+      check "manifest chunks" (List.length decoded.chunks = 1) "chunk count";
+      check "manifest optional fields omitted"
+        ((List.hd decoded.chunks).plaintext_size = None)
+        "optional field should be omitted"
+  | Error e -> fail "manifest roundtrip" e)
+
 let test_roundtrips () =
   with_store "roundtrips" (fun _dir _config store ->
       let datasets =
@@ -779,6 +868,7 @@ let () =
   run "crypto" test_crypto;
   run "chunker" test_chunker;
   run "naming" test_naming;
+  run "durability helpers" test_durability_helpers;
   run "roundtrips" test_roundtrips;
   run "dedup and rm" test_dedup_and_rm;
   run "packing count" test_packing_count;

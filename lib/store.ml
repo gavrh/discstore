@@ -6,6 +6,7 @@ type gc_report = {
   intents_removed : int;
   blobs_removed : int;
   packs_removed : int;
+  messages_removed : int;
 }
 
 type fsck_report = {
@@ -22,6 +23,22 @@ type scrub_report = {
   checked_chunks : int;
   checked_locations : int;
   failures : (string * string) list;
+}
+
+type repair_report = {
+  repaired : (string * int) list;
+  unrecoverable : (string * string) list;
+}
+
+type rebuild_report = {
+  channels_scanned : int;
+  messages_scanned : int;
+  objects : int;
+  chunks : int;
+  locations : int;
+  packs : int;
+  manifests : int;
+  errors : string list;
 }
 
 let rec mkdir_p path =
@@ -50,9 +67,10 @@ module Make (B : Blob_store.S) = struct
     catalog : Catalog.t;
     blob : B.t;
     master_key : string;
+    remote : Remote.ops option;
   }
 
-  let create_with (config : Config.t) blob =
+  let create_with ?remote (config : Config.t) blob =
     let master_key =
       match Crypto.parse_master_key config.master_key with
       | Result.Ok _ -> String.trim config.master_key
@@ -61,7 +79,7 @@ module Make (B : Blob_store.S) = struct
     mkdir_p (Filename.dirname config.catalog_path);
     mkdir_p config.blob_dir;
     let catalog = Catalog.open_ config.catalog_path in
-    { config; catalog; blob; master_key }
+    { config; catalog; blob; master_key; remote }
 
   let create (config : Config.t) =
     let blob = B.create config.blob_dir in
@@ -71,6 +89,21 @@ module Make (B : Blob_store.S) = struct
   let catalog t = t.catalog
   let backend t = t.blob
   let config t = t.config
+  let remote t = t.remote
+
+  type scanned_attachment = {
+    name : Naming.t;
+    attachment : Remote.attachment;
+    message : Remote.message;
+    location : Remote.location;
+  }
+
+  type scanned_manifest = {
+    manifest : Manifest.t;
+    manifest_attachment : Remote.attachment;
+    manifest_message : Remote.message;
+    manifest_location : Remote.location;
+  }
 
   let volume_add t ?(guild_id = "") ?(channel_id = "")
       ?(max_file_bytes = t.config.default_max_file_bytes) ?id () =
@@ -378,6 +411,62 @@ module Make (B : Blob_store.S) = struct
             ~container:sealed.container ~now;
         chunk
 
+  let manifest_of_object t ~(volume : Catalog.volume) ~(object_info : Catalog.object_info)
+      ~chunks =
+    let chunk_entries =
+      List.mapi
+        (fun ordinal (chunk : Catalog.chunk) ->
+          let locations =
+            Catalog.get_locations t.catalog chunk.id
+            |> List.map (fun (loc : Catalog.location) ->
+                   {
+                     Manifest.volume_id = loc.volume_id;
+                     replica_index = loc.replica_index;
+                     pack_id = loc.pack_id;
+                     frame_offset = loc.frame_offset;
+                     frame_length = loc.frame_length;
+                     blob_name = loc.blob_name;
+                   })
+          in
+          {
+            Manifest.id = chunk.id;
+            ordinal;
+            codec = chunk.codec;
+            sequence = ordinal;
+            flags = chunk.flags;
+            plaintext_size = Some chunk.plaintext_size;
+            stored_size = Some chunk.stored_size;
+            nonce = Some chunk.nonce;
+            key_ref = Some chunk.key_ref;
+            container_version = Some chunk.container_version;
+            locations;
+          })
+        chunks
+    in
+    {
+      Manifest.version = 1;
+      object_info =
+        {
+          Manifest.id = object_info.id;
+          owner = object_info.owner;
+          name = object_info.name;
+          size = object_info.size;
+          whole_hash = object_info.whole_hash;
+          codec_summary = object_info.codec_summary;
+          wrapped_key = object_info.wrapped_key;
+          created_at = object_info.created_at;
+        };
+      chunks = chunk_entries;
+      volume =
+        Some
+          {
+            Manifest.id = volume.id;
+            guild_id = volume.guild_id;
+            channel_id = volume.channel_id;
+            max_file_bytes = volume.max_file_bytes;
+          };
+    }
+
   let put t ~name data =
     let volume =
       match Catalog.pick_volume t.catalog with
@@ -416,6 +505,55 @@ module Make (B : Blob_store.S) = struct
         created_at = now;
       }
     in
+    let manifest_pending =
+      match t.remote with
+      | None -> None
+      | Some _ ->
+          let manifest =
+            manifest_of_object t ~volume ~object_info ~chunks
+          in
+          let manifest_data = Manifest.encode manifest in
+          let blob_name =
+            Naming.encode
+              {
+                kind = Naming.Manifest;
+                hash = Crypto.blake2b_256 manifest_data;
+                sequence = 0;
+                codec = "j";
+                flags = 0;
+              }
+          in
+          let intent =
+            new_intent ~object_id
+              ~chunk_ids:(List.map (fun (c : Catalog.chunk) -> c.id) chunks)
+              ~kind:"manifest" ~blob_names:[ blob_name ]
+          in
+          Catalog.insert_intent t.catalog intent;
+          let location =
+            match B.put t.blob ~name:blob_name ~data:manifest_data with
+            | Result.Ok location -> location
+            | Result.Error e -> raise (Error e)
+          in
+          let channel_id, message_id =
+            match t.remote with
+            | Some remote -> (
+                match remote.describe_location location with
+                | Some loc -> (loc.Remote.channel_id, loc.message_id)
+                | None -> (volume.channel_id, ""))
+            | None -> (volume.channel_id, "")
+          in
+          Some
+            ( intent,
+              {
+                Catalog.object_id = object_id;
+                volume_id = volume.id;
+                channel_id;
+                message_id;
+                attachment_id = location;
+                blob_name;
+                created_at = now;
+              } )
+    in
     (try
        Catalog.with_tx t.catalog (fun () ->
            Catalog.insert_object t.catalog object_info;
@@ -423,7 +561,12 @@ module Make (B : Blob_store.S) = struct
              (fun ordinal (chunk : Catalog.chunk) ->
                Catalog.add_chunk_ref t.catalog ~chunk_id:chunk.id ~object_id
                  ~ordinal)
-             chunks)
+             chunks;
+           match manifest_pending with
+           | None -> ()
+           | Some (intent, manifest) ->
+               Catalog.insert_manifest t.catalog manifest;
+               Catalog.delete_intent t.catalog intent.id)
      with exn -> (
        match exn with Catalog.Error e -> raise (Error e) | _ -> raise exn));
     object_info
@@ -451,6 +594,66 @@ module Make (B : Blob_store.S) = struct
                   else if Crypto.chunk_id plaintext <> chunk.id then
                     Result.Error "plaintext hash mismatch"
                   else Result.Ok plaintext))
+
+  let read_container t (loc : Catalog.location) =
+    match B.get t.blob ~location:loc.attachment_id with
+    | Result.Error e -> Result.Error e
+    | Result.Ok blob -> (
+        let blob_len = String.length blob in
+        if
+          loc.frame_offset < 0 || loc.frame_length < 0
+          || loc.frame_offset + loc.frame_length > blob_len
+        then Result.Error ("location out of bounds for chunk " ^ loc.chunk_id)
+        else
+          Result.Ok (String.sub blob loc.frame_offset loc.frame_length))
+
+  let container_matches t (chunk : Catalog.chunk) container =
+    match Crypto.unwrap_key ~master_key:t.master_key chunk.key_ref with
+    | Result.Error e -> Result.Error e
+    | Result.Ok key -> (
+        match Crypto.unseal ~key container with
+        | Result.Error e -> Result.Error e
+        | Result.Ok (plaintext, codec, _flags) ->
+            if codec <> chunk.codec then Result.Error "codec mismatch"
+            else if String.length plaintext <> chunk.plaintext_size then
+              Result.Error "plaintext size mismatch"
+            else if Crypto.chunk_id plaintext <> chunk.id then
+              Result.Error "plaintext hash mismatch"
+            else Result.Ok ())
+
+  let compare_message_id a b =
+    match (Int64.of_string_opt a, Int64.of_string_opt b) with
+    | Some x, Some y -> Int64.compare x y
+    | _ -> String.compare a b
+
+  let scan_channel remote ~channel_id =
+    let rec loop before acc =
+      let before_arg = before in
+      let after_arg = None in
+      match
+        remote.Remote.list_messages ~channel_id ~before:before_arg
+          ~after:after_arg ~limit:100
+      with
+      | Result.Error e -> Result.Error e
+      | Result.Ok [] -> Result.Ok (List.rev acc)
+      | Result.Ok messages ->
+          let oldest =
+            List.fold_left
+              (fun current (message : Remote.message) ->
+                if compare_message_id message.message_id current < 0 then
+                  message.message_id
+                else current)
+              (List.hd messages).message_id messages
+          in
+          let no_progress =
+            match before with Some previous -> previous = oldest | None -> false
+          in
+          if no_progress then Result.Ok (List.rev (messages @ acc))
+          else if List.length messages < 100 then
+            Result.Ok (List.rev (messages @ acc))
+          else loop (Some oldest) (messages @ acc)
+    in
+    loop None []
 
   let read_chunk t (chunk : Catalog.chunk) =
     let locations = Catalog.get_locations t.catalog chunk.id in
@@ -609,6 +812,11 @@ module Make (B : Blob_store.S) = struct
         Hashtbl.replace live pack.blob_name ())
       (Catalog.list_packs t.catalog);
     List.iter
+      (fun (manifest : Catalog.manifest) ->
+        Hashtbl.replace live manifest.attachment_id ();
+        Hashtbl.replace live manifest.blob_name ())
+      (Catalog.list_manifests t.catalog);
+    List.iter
       (fun (intent : Catalog.intent) ->
         List.iter (fun name -> Hashtbl.replace live name ()) intent.blob_names)
       (Catalog.list_intents t.catalog);
@@ -620,15 +828,122 @@ module Make (B : Blob_store.S) = struct
           | Result.Ok () -> incr blobs_removed
           | Result.Error _ -> ())
       (B.list t.blob);
+    let messages_removed = ref 0 in
+    (match t.remote with
+    | None -> ()
+    | Some remote ->
+        let channels =
+          Catalog.list_volumes t.catalog
+          |> List.filter_map (fun (volume : Catalog.volume) ->
+                 if volume.channel_id = "" then None
+                 else Some volume.channel_id)
+          |> List.sort_uniq compare
+        in
+        if channels <> [] then begin
+          let referenced_names = Hashtbl.create 128 in
+          let referenced_ids = Hashtbl.create 128 in
+          let add_reference blob_name encoded_location =
+            if blob_name <> "" then
+              Hashtbl.replace referenced_names blob_name ();
+            match remote.describe_location encoded_location with
+            | Some loc ->
+                Hashtbl.replace referenced_ids loc.Remote.attachment_id ()
+            | None -> ()
+          in
+          List.iter
+            (fun (loc : Catalog.location) ->
+              add_reference loc.blob_name loc.attachment_id)
+            (Catalog.list_locations t.catalog);
+          List.iter
+            (fun (manifest : Catalog.manifest) ->
+              add_reference manifest.blob_name manifest.attachment_id)
+            (Catalog.list_manifests t.catalog);
+          List.iter
+            (fun (pack : Catalog.pack) ->
+              add_reference pack.blob_name pack.blob_location)
+            (Catalog.list_packs t.catalog);
+          List.iter
+            (fun (intent : Catalog.intent) ->
+              List.iter
+                (fun name ->
+                  if name <> "" then
+                    Hashtbl.replace referenced_names name ())
+                intent.blob_names)
+            (Catalog.list_intents t.catalog);
+          let cutoff = now -. grace in
+          let orphan_locations = ref [] in
+          List.iter
+            (fun channel_id ->
+              match scan_channel remote ~channel_id with
+              | Result.Error _ -> ()
+              | Result.Ok messages ->
+                  List.iter
+                    (fun (message : Remote.message) ->
+                      if message.attachments <> [] then begin
+                        let all_unreferenced =
+                          List.for_all
+                            (fun (attachment : Remote.attachment) ->
+                              (not
+                                 (Hashtbl.mem referenced_names
+                                    attachment.filename))
+                              && not
+                                   (Hashtbl.mem referenced_ids
+                                      attachment.attachment_id))
+                            message.attachments
+                        in
+                        let old_enough =
+                          match message.timestamp with
+                          | Some timestamp -> timestamp <= cutoff
+                          | None -> false
+                        in
+                        if all_unreferenced && old_enough then
+                          List.iter
+                            (fun (attachment : Remote.attachment) ->
+                              orphan_locations :=
+                                {
+                                  Remote.channel_id = message.channel_id;
+                                  message_id = message.message_id;
+                                  attachment_id = attachment.attachment_id;
+                                  filename = attachment.filename;
+                                }
+                                :: !orphan_locations)
+                            message.attachments
+                      end)
+                    messages)
+            channels;
+          if !orphan_locations <> [] then
+            match remote.delete_locations (List.rev !orphan_locations) with
+            | Result.Ok count -> messages_removed := count
+            | Result.Error _ -> ()
+        end);
     {
       chunks_removed;
       locations_removed = !locations_removed;
       intents_removed = !intents_removed;
       blobs_removed = !blobs_removed;
       packs_removed = !packs_removed;
+      messages_removed = !messages_removed;
     }
 
-  let scrub t =
+  let remote_location_of_catalog (remote : Remote.ops)
+      (loc : Catalog.location) =
+    match remote.describe_location loc.attachment_id with
+    | Some location -> Some location
+    | None ->
+        if loc.channel_id <> "" && loc.message_id <> "" then
+          Some
+            {
+              Remote.channel_id = loc.channel_id;
+              message_id = loc.message_id;
+              attachment_id = loc.attachment_id;
+              filename = loc.blob_name;
+            }
+        else None
+
+  let scrub ?checksum t =
+    let checksum =
+      match checksum with Some value -> value | None -> t.remote = None
+    in
     let failures = ref [] in
     let checked_chunks = ref 0 in
     let checked_locations = ref 0 in
@@ -644,8 +959,27 @@ module Make (B : Blob_store.S) = struct
             (fun (loc : Catalog.location) ->
               if loc.state = "present" then begin
                 incr checked_locations;
-                match read_at_location t chunk loc with
-                | Result.Ok _ -> (
+                let result =
+                  if checksum then
+                    match read_at_location t chunk loc with
+                    | Result.Ok _ -> Result.Ok ()
+                    | Result.Error e -> Result.Error e
+                  else
+                    match t.remote with
+                    | Some remote -> (
+                        match remote_location_of_catalog remote loc with
+                        | Some location -> remote.check_location location
+                        | None -> (
+                            match B.exists t.blob ~location:loc.attachment_id with
+                            | true -> Result.Ok ()
+                            | false -> Result.Error "missing blob"))
+                    | None -> (
+                        match read_at_location t chunk loc with
+                        | Result.Ok _ -> Result.Ok ()
+                        | Result.Error e -> Result.Error e)
+                in
+                match result with
+                | Result.Ok () -> (
                     try
                       Catalog.set_location_verified t.catalog
                         ~chunk_id:loc.chunk_id ~volume_id:loc.volume_id
@@ -665,6 +999,669 @@ module Make (B : Blob_store.S) = struct
       checked_chunks = !checked_chunks;
       checked_locations = !checked_locations;
       failures = List.rev !failures;
+    }
+
+  let repair ?(checksum = true) t =
+    ignore (scrub ~checksum t);
+    let now = Catalog.now () in
+    let repaired = ref [] in
+    let unrecoverable = ref [] in
+    let repair_one (chunk : Catalog.chunk) (locations : Catalog.location list)
+        (bad : Catalog.location) =
+      let candidates =
+        List.filter
+          (fun (loc : Catalog.location) ->
+            loc.state = "present"
+            && (loc.volume_id <> bad.volume_id
+               || loc.replica_index <> bad.replica_index))
+          locations
+      in
+      let rec find_source = function
+        | [] -> Result.Error "no other present location"
+        | (source : Catalog.location) :: rest -> (
+            match read_container t source with
+            | Result.Error e -> find_source rest
+            | Result.Ok container -> (
+                match container_matches t chunk container with
+                | Result.Ok () -> Result.Ok (source, container)
+                | Result.Error _ -> find_source rest))
+      in
+      match find_source candidates with
+      | Result.Error message ->
+          unrecoverable := (chunk.id, message) :: !unrecoverable
+      | Result.Ok (source, container) ->
+          let sequence =
+            match Naming.decode source.blob_name with
+            | Some name -> name.Naming.sequence
+            | None -> 0
+          in
+          let blob_name =
+            Naming.encode
+              {
+                kind = Naming.Chunk;
+                hash = chunk.id;
+                sequence;
+                codec = filename_codec chunk.codec;
+                flags = chunk.flags;
+              }
+          in
+          (match B.put t.blob ~name:blob_name ~data:container with
+          | Result.Error e -> unrecoverable := (chunk.id, e) :: !unrecoverable
+          | Result.Ok new_location -> (
+              let channel_id, message_id =
+                match t.remote with
+                | Some remote -> (
+                    match remote.describe_location new_location with
+                    | Some loc -> (loc.Remote.channel_id, loc.message_id)
+                    | None -> (bad.channel_id, ""))
+                | None -> (bad.channel_id, "")
+              in
+              try
+                Catalog.with_tx t.catalog (fun () ->
+                    Catalog.upsert_location t.catalog
+                      {
+                        bad with
+                        channel_id;
+                        message_id;
+                        attachment_id = new_location;
+                        verified_at = Some now;
+                        state = "present";
+                        blob_name;
+                        pack_id = None;
+                        frame_offset = 0;
+                        frame_length = String.length container;
+                      };
+                    (match bad.pack_id with
+                    | None -> ()
+                    | Some pack_id ->
+                        Catalog.delete_pack_member t.catalog ~pack_id
+                          ~chunk_id:chunk.id;
+                        let members =
+                          Catalog.get_pack_members t.catalog pack_id
+                        in
+                        if members = [] then (
+                          match Catalog.get_pack t.catalog pack_id with
+                          | Some pack ->
+                              Catalog.delete_pack t.catalog pack_id;
+                              Catalog.update_volume_used t.catalog
+                                ~id:pack.volume_id ~delta:(-pack.blob_size)
+                          | None -> ())
+                        else
+                          Catalog.update_pack_counts t.catalog ~pack_id
+                            ~member_count:(List.length members)
+                            ~total_bytes:
+                              (Catalog.pack_live_bytes t.catalog pack_id));
+                    repaired := (chunk.id, bad.replica_index) :: !repaired)
+              with exn ->
+                unrecoverable :=
+                  (chunk.id, Printexc.to_string exn) :: !unrecoverable))
+    in
+    List.iter
+      (fun (chunk : Catalog.chunk) ->
+        let locations = Catalog.get_locations t.catalog chunk.id in
+        let bad_locations =
+          List.filter
+            (fun (loc : Catalog.location) -> loc.state <> "present")
+            locations
+        in
+        List.iter (repair_one chunk locations) bad_locations)
+      (Catalog.list_chunks t.catalog);
+    {
+      repaired = List.rev !repaired;
+      unrecoverable = List.rev !unrecoverable;
+    }
+
+  let rebuild ?(channels = []) t =
+    let remote =
+      match t.remote with
+      | Some remote -> remote
+      | None -> raise (Error "rebuild requires a remote backend")
+    in
+    let now = Catalog.now () in
+    let catalog_channels =
+      Catalog.list_volumes t.catalog
+      |> List.filter_map (fun (volume : Catalog.volume) ->
+             if volume.channel_id = "" then None
+             else Some volume.channel_id)
+    in
+    let channels =
+      List.sort_uniq compare
+        (channels @ catalog_channels @ t.config.discord_channels)
+    in
+    let errors = ref [] in
+    let messages_scanned = ref 0 in
+    let manifest_records = ref [] in
+    let chunk_records = ref [] in
+    let pack_records = ref [] in
+    let scanned_channels = ref [] in
+    List.iter
+      (fun channel_id ->
+        match scan_channel remote ~channel_id with
+        | Result.Error e ->
+            errors := ("channel " ^ channel_id ^ ": " ^ e) :: !errors
+        | Result.Ok messages ->
+            scanned_channels := channel_id :: !scanned_channels;
+            List.iter
+              (fun (message : Remote.message) ->
+                incr messages_scanned;
+                List.iter
+                  (fun (attachment : Remote.attachment) ->
+                    match Naming.decode attachment.filename with
+                    | None -> ()
+                    | Some name ->
+                        let location : Remote.location =
+                          {
+                            channel_id = message.channel_id;
+                            message_id = message.message_id;
+                            attachment_id = attachment.attachment_id;
+                            filename = attachment.filename;
+                          }
+                        in
+                        let scanned =
+                          {
+                            name;
+                            attachment;
+                            message;
+                            location;
+                          }
+                        in
+                        (match name.kind with
+                        | Naming.Chunk ->
+                            chunk_records := scanned :: !chunk_records
+                        | Naming.Pack ->
+                            pack_records := scanned :: !pack_records
+                        | Naming.Manifest -> (
+                            let encoded = remote.encode_location location in
+                            match B.get t.blob ~location:encoded with
+                            | Result.Error e ->
+                                errors :=
+                                  ("manifest " ^ attachment.filename ^ ": " ^ e)
+                                  :: !errors
+                            | Result.Ok data -> (
+                                match Manifest.of_json data with
+                                | Result.Error e ->
+                                    errors :=
+                                      ("manifest " ^ attachment.filename ^ ": "
+                                     ^ e)
+                                      :: !errors
+                                | Result.Ok manifest ->
+                                    manifest_records :=
+                                      {
+                                        manifest;
+                                        manifest_attachment = attachment;
+                                        manifest_message = message;
+                                        manifest_location = location;
+                                      }
+                                      :: !manifest_records)))
+                  )
+                  message.attachments)
+              messages)
+      channels;
+    let chunks_by_filename = Hashtbl.create 128 in
+    let latest_chunk_by_id = Hashtbl.create 128 in
+    List.iter
+      (fun (scanned : scanned_attachment) ->
+        let previous =
+          Hashtbl.find_opt chunks_by_filename scanned.attachment.filename
+        in
+        let replace =
+          match previous with
+          | None -> true
+          | Some old ->
+              compare_message_id scanned.message.message_id
+                old.message.message_id
+              >= 0
+        in
+        if replace then
+          Hashtbl.replace chunks_by_filename scanned.attachment.filename
+            scanned;
+        if scanned.name.kind = Naming.Chunk then
+          match Hashtbl.find_opt latest_chunk_by_id scanned.name.hash with
+          | None ->
+              Hashtbl.replace latest_chunk_by_id scanned.name.hash scanned
+          | Some old ->
+              if
+                compare_message_id scanned.message.message_id
+                  old.message.message_id
+                >= 0
+              then
+                Hashtbl.replace latest_chunk_by_id scanned.name.hash scanned)
+      !chunk_records;
+    let pack_by_id = Hashtbl.create 64 in
+    List.iter
+      (fun (scanned : scanned_attachment) ->
+        let pack_id = scanned.name.hash in
+        let replace =
+          match Hashtbl.find_opt pack_by_id pack_id with
+          | None -> true
+          | Some (old : scanned_attachment) ->
+              let by_sequence =
+                Int.compare scanned.name.sequence old.name.sequence
+              in
+              if by_sequence <> 0 then by_sequence > 0
+              else
+                compare_message_id scanned.message.message_id
+                  old.message.message_id
+                >= 0
+        in
+        if replace then Hashtbl.replace pack_by_id pack_id scanned)
+      !pack_records;
+    let manifest_by_object = Hashtbl.create 64 in
+    List.iter
+      (fun (scanned : scanned_manifest) ->
+        let object_id = scanned.manifest.object_info.id in
+        let replace =
+          match Hashtbl.find_opt manifest_by_object object_id with
+          | None -> true
+          | Some (old : scanned_manifest) ->
+              compare_message_id scanned.manifest_message.message_id
+                old.manifest_message.message_id
+              >= 0
+        in
+        if replace then
+          Hashtbl.replace manifest_by_object object_id scanned)
+      !manifest_records;
+    let volumes_by_channel = Hashtbl.create 8 in
+    let volume_for_channel channel_id =
+      match Hashtbl.find_opt volumes_by_channel channel_id with
+      | Some volume -> volume
+      | None -> (
+          let volume =
+            match Catalog.get_volume_by_channel t.catalog channel_id with
+            | Some volume -> volume
+            | None -> (
+                let manifest_volume =
+                  Hashtbl.fold
+                    (fun _ (scanned : scanned_manifest) acc ->
+                      match acc with
+                      | Some _ -> acc
+                      | None -> (
+                          match scanned.manifest.volume with
+                          | Some volume when volume.channel_id = channel_id ->
+                              Some volume
+                          | _ -> None))
+                    manifest_by_object None
+                in
+                match manifest_volume with
+                | Some volume ->
+                    Catalog.upsert_volume t.catalog ~id:volume.id
+                      ~guild_id:volume.guild_id ~channel_id
+                      ~max_file_bytes:
+                        (if volume.max_file_bytes > 0 then
+                           volume.max_file_bytes
+                         else t.config.default_max_file_bytes)
+                | None ->
+                    let id =
+                      "vol-"
+                      ^ String.sub
+                          (Crypto.blake2b_256 ("channel:" ^ channel_id))
+                          0 16
+                    in
+                    Catalog.upsert_volume t.catalog ~id
+                      ~guild_id:t.config.discord_guild_id ~channel_id
+                      ~max_file_bytes:t.config.default_max_file_bytes)
+          in
+          Hashtbl.replace volumes_by_channel channel_id volume;
+          volume)
+    in
+    let objects_written = ref 0 in
+    let chunks_written = ref 0 in
+    let locations_written = ref 0 in
+    let packs_written = ref 0 in
+    let manifests_written = ref 0 in
+    let pack_members = Hashtbl.create 128 in
+    (try
+       Catalog.with_tx t.catalog (fun () ->
+          Hashtbl.iter
+            (fun _ (scanned : scanned_manifest) ->
+              let manifest = scanned.manifest in
+              let object_info = manifest.object_info in
+              let volume =
+                volume_for_channel scanned.manifest_message.channel_id
+              in
+              let created_at =
+                if object_info.created_at > 0.0 then object_info.created_at
+                else
+                  Option.value scanned.manifest_message.timestamp ~default:now
+              in
+              Catalog.upsert_object t.catalog
+                {
+                  Catalog.id = object_info.id;
+                  owner = object_info.owner;
+                  name = object_info.name;
+                  size = object_info.size;
+                  whole_hash = object_info.whole_hash;
+                  codec_summary = object_info.codec_summary;
+                  preview_ref = None;
+                  state = "committed";
+                  wrapped_key = object_info.wrapped_key;
+                  created_at;
+                };
+              incr objects_written;
+              let manifest_encoded =
+                remote.encode_location scanned.manifest_location
+              in
+              Catalog.upsert_manifest t.catalog
+                {
+                  Catalog.object_id = object_info.id;
+                  volume_id = volume.id;
+                  channel_id = scanned.manifest_location.channel_id;
+                  message_id = scanned.manifest_location.message_id;
+                  attachment_id = manifest_encoded;
+                  blob_name = scanned.manifest_attachment.filename;
+                  created_at;
+                };
+              incr manifests_written;
+              let chunks =
+                List.sort
+                  (fun (a : Manifest.chunk) (b : Manifest.chunk) ->
+                    Int.compare a.ordinal b.ordinal)
+                  manifest.chunks
+              in
+              List.iter
+                (fun (entry : Manifest.chunk) ->
+                  let resolved = ref [] in
+                  let entry_locations =
+                    if entry.locations = [] then
+                      [
+                        {
+                          Manifest.volume_id = volume.id;
+                          replica_index = 0;
+                          pack_id = None;
+                          frame_offset = 0;
+                          frame_length =
+                            Option.value entry.stored_size ~default:0;
+                          blob_name = "";
+                        };
+                      ]
+                    else entry.locations
+                  in
+                  List.iter
+                    (fun (manifest_location : Manifest.location) ->
+                      let location_volume_id =
+                        if
+                          manifest_location.volume_id <> ""
+                          && Catalog.get_volume t.catalog
+                               manifest_location.volume_id
+                             <> None
+                        then manifest_location.volume_id
+                        else volume.id
+                      in
+                      match manifest_location.pack_id with
+                      | Some pack_id -> (
+                          match Hashtbl.find_opt pack_by_id pack_id with
+                          | None ->
+                              errors :=
+                                ("missing pack " ^ pack_id ^ " for chunk "
+                               ^ entry.id)
+                                :: !errors
+                          | Some (pack : scanned_attachment) ->
+                              let encoded =
+                                remote.encode_location pack.location
+                              in
+                              let frame_offset = manifest_location.frame_offset in
+                              let frame_length = manifest_location.frame_length in
+                              resolved :=
+                                (encoded, frame_offset, frame_length) :: !resolved;
+                              Hashtbl.replace pack_members (pack_id, entry.id)
+                                (frame_offset, frame_length);
+                              Catalog.upsert_location t.catalog
+                                {
+                                  Catalog.chunk_id = entry.id;
+                                  volume_id = location_volume_id;
+                                  channel_id = pack.location.channel_id;
+                                  message_id = pack.location.message_id;
+                                  attachment_id = encoded;
+                                  replica_index =
+                                    manifest_location.replica_index;
+                                  verified_at = Some now;
+                                  state = "present";
+                                  blob_name = pack.attachment.filename;
+                                  pack_id = Some pack_id;
+                                  frame_offset;
+                                  frame_length;
+                                };
+                              incr locations_written)
+                      | None ->
+                          let chosen =
+                            let by_name =
+                              if manifest_location.blob_name <> "" then
+                                match
+                                  Hashtbl.find_opt chunks_by_filename
+                                    manifest_location.blob_name
+                                with
+                                | Some scanned
+                                  when scanned.name.hash = entry.id ->
+                                    Some scanned
+                                | _ -> None
+                              else None
+                            in
+                            match by_name with
+                            | Some _ as found -> found
+                            | None ->
+                                Hashtbl.find_opt latest_chunk_by_id entry.id
+                          in
+                          (match chosen with
+                          | None ->
+                              errors :=
+                                ("missing chunk attachment for " ^ entry.id)
+                                :: !errors
+                          | Some (scanned : scanned_attachment) ->
+                              let encoded =
+                                remote.encode_location scanned.location
+                              in
+                              let frame_length =
+                                if manifest_location.frame_length > 0 then
+                                  manifest_location.frame_length
+                                else
+                                  match entry.stored_size with
+                                  | Some size -> size
+                                  | None ->
+                                      Option.value scanned.attachment.size
+                                        ~default:0
+                              in
+                              resolved :=
+                                (encoded, 0, frame_length) :: !resolved;
+                              Catalog.upsert_location t.catalog
+                                {
+                                  Catalog.chunk_id = entry.id;
+                                  volume_id = location_volume_id;
+                                  channel_id = scanned.location.channel_id;
+                                  message_id = scanned.location.message_id;
+                                  attachment_id = encoded;
+                                  replica_index =
+                                    manifest_location.replica_index;
+                                  verified_at = Some now;
+                                  state = "present";
+                                  blob_name = scanned.attachment.filename;
+                                  pack_id = None;
+                                  frame_offset = 0;
+                                  frame_length;
+                                };
+                              incr locations_written))
+                    entry_locations;
+                  let header_result = ref None in
+                  let container_length = ref None in
+                  let needs_header =
+                    entry.plaintext_size = None || entry.nonce = None
+                    || entry.stored_size = None
+                    || entry.container_version = None
+                  in
+                  (if needs_header then
+                     match List.rev !resolved with
+                     | (encoded, offset, length) :: _ -> (
+                         match B.get t.blob ~location:encoded with
+                         | Result.Error e ->
+                             errors :=
+                               ("chunk " ^ entry.id ^ " header fetch: " ^ e)
+                               :: !errors
+                         | Result.Ok blob ->
+                             if
+                               offset >= 0 && length >= 0
+                               && offset + length <= String.length blob
+                             then (
+                               let container =
+                                 String.sub blob offset length
+                               in
+                               container_length :=
+                                 Some (String.length container);
+                               match Crypto.parse_header container with
+                               | Result.Ok header ->
+                                   header_result := Some header
+                               | Result.Error e ->
+                                   errors :=
+                                     ("chunk " ^ entry.id ^ " header: " ^ e)
+                                     :: !errors))
+                     | [] -> ());
+                  let plaintext_size =
+                    match entry.plaintext_size with
+                    | Some value -> value
+                    | None -> (
+                        match !header_result with
+                        | Some (header : Crypto.header) ->
+                            header.plaintext_size
+                        | None -> 0)
+                  in
+                  let stored_size =
+                    match entry.stored_size with
+                    | Some value -> value
+                    | None -> (
+                        match !container_length with
+                        | Some length -> length
+                        | None -> (
+                            match !header_result with
+                            | Some (header : Crypto.header) ->
+                                header.plaintext_size
+                            | None -> 0))
+                  in
+                  let nonce =
+                    match entry.nonce with
+                    | Some value -> value
+                    | None -> (
+                        match !header_result with
+                        | Some (header : Crypto.header) -> header.nonce
+                        | None -> "")
+                  in
+                  let container_version =
+                    match entry.container_version with
+                    | Some value -> value
+                    | None -> (
+                        match !header_result with
+                        | Some (header : Crypto.header) -> header.version
+                        | None -> Crypto.format_version)
+                  in
+                  let key_ref =
+                    match entry.key_ref with
+                    | Some value when value <> "" -> value
+                    | _ -> manifest.object_info.wrapped_key
+                  in
+                  Catalog.upsert_chunk t.catalog
+                    {
+                      Catalog.id = entry.id;
+                      plaintext_size;
+                      stored_size;
+                      codec = entry.codec;
+                      nonce;
+                      key_ref = key_ref;
+                      flags = entry.flags;
+                      container_version;
+                      created_at;
+                    };
+                  incr chunks_written;
+                  Catalog.upsert_chunk_ref t.catalog ~chunk_id:entry.id
+                    ~object_id:object_info.id ~ordinal:entry.ordinal)
+                chunks)
+            manifest_by_object;
+          let pack_ids =
+            Hashtbl.fold
+              (fun (pack_id, _) _ acc ->
+                if List.mem pack_id acc then acc else pack_id :: acc)
+              pack_members []
+          in
+          List.iter
+            (fun pack_id ->
+              let members =
+                Hashtbl.fold
+                  (fun (pid, cid) (offset, length) acc ->
+                    if pid = pack_id then (cid, offset, length) :: acc
+                    else acc)
+                  pack_members []
+                |> List.sort (fun (cid_a, off_a, _) (cid_b, off_b, _) ->
+                       let by_offset = Int.compare off_a off_b in
+                       if by_offset <> 0 then by_offset
+                       else String.compare cid_a cid_b)
+              in
+              if members <> [] then
+                match Hashtbl.find_opt pack_by_id pack_id with
+                | None ->
+                    errors :=
+                      ("missing pack attachment for " ^ pack_id) :: !errors
+                | Some (pack : scanned_attachment) ->
+                    let volume = volume_for_channel pack.message.channel_id in
+                    let total_bytes =
+                      List.fold_left
+                        (fun total (_, _, length) -> total + length)
+                        0 members
+                    in
+                    let blob_size =
+                      match pack.attachment.size with
+                      | Some size -> size
+                      | None -> (
+                          match
+                            B.get t.blob
+                              ~location:(remote.encode_location pack.location)
+                          with
+                          | Result.Ok blob -> String.length blob
+                          | Result.Error _ -> 0)
+                    in
+                    let member_count = List.length members in
+                    let sealed =
+                      member_count >= t.config.pack_max_objects
+                      || total_bytes >= t.config.pack_max_bytes
+                    in
+                    let created_at =
+                      Option.value pack.message.timestamp ~default:now
+                    in
+                    Catalog.upsert_pack t.catalog
+                      {
+                        Catalog.id = pack_id;
+                        volume_id = volume.id;
+                        blob_name = pack.attachment.filename;
+                        blob_location = remote.encode_location pack.location;
+                        sealed;
+                        member_count;
+                        total_bytes;
+                        blob_size;
+                        created_at;
+                        updated_at = created_at;
+                      };
+                    List.iteri
+                      (fun ordinal (cid, offset, length) ->
+                        Catalog.upsert_pack_member t.catalog
+                          {
+                            Catalog.pack_id = pack_id;
+                            chunk_id = cid;
+                            ordinal;
+                            frame_offset = offset;
+                            frame_length = length;
+                          })
+                      members;
+                    incr packs_written)
+            pack_ids)
+    with exn -> (
+      match exn with
+      | Catalog.Error e -> raise (Error e)
+      | Error _ as error -> raise error
+      | _ -> raise exn));
+    {
+      channels_scanned = List.length (List.sort_uniq compare !scanned_channels);
+      messages_scanned = !messages_scanned;
+      objects = !objects_written;
+      chunks = !chunks_written;
+      locations = !locations_written;
+      packs = !packs_written;
+      manifests = !manifests_written;
+      errors = List.rev !errors;
     }
 
   let fsck t =
@@ -792,7 +1789,7 @@ module Make (B : Blob_store.S) = struct
                 else
                   match read_at_location t chunk loc with
                   | Result.Ok _ -> ()
-                  | Error e -> error ("chunk " ^ chunk.id ^ " is corrupt: " ^ e)
+                  | Result.Error e -> error ("chunk " ^ chunk.id ^ " is corrupt: " ^ e)
                 end)
             locs)
       chunks;

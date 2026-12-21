@@ -212,6 +212,16 @@ CREATE TABLE IF NOT EXISTS pack_members (
 CREATE INDEX IF NOT EXISTS pack_members_pack_idx ON pack_members(pack_id, ordinal);
 CREATE INDEX IF NOT EXISTS pack_members_chunk_idx ON pack_members(chunk_id);
 
+CREATE TABLE IF NOT EXISTS manifests (
+  object_id TEXT PRIMARY KEY,
+  volume_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL DEFAULT '',
+  message_id TEXT NOT NULL DEFAULT '',
+  attachment_id TEXT NOT NULL,
+  blob_name TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
@@ -320,6 +330,37 @@ let list_volumes c =
     []
   |> List.map volume_of_row
 
+let get_volume_by_channel c channel_id =
+  match
+    query c
+      ("SELECT " ^ volume_columns
+     ^ " FROM volumes WHERE channel_id = ? ORDER BY created_at, id LIMIT 1")
+      [ d_text channel_id ]
+  with
+  | [] -> None
+  | row :: _ -> Some (volume_of_row row)
+
+let upsert_volume c ~id ~guild_id ~channel_id ~max_file_bytes =
+  let created_at = now () in
+  execute c
+    "INSERT INTO volumes (id, guild_id, channel_id, max_file_bytes, \
+     used_bytes, health, created_at) VALUES (?, ?, ?, ?, 0, 'healthy', ?) \
+     ON CONFLICT(id) DO UPDATE SET guild_id = CASE WHEN volumes.guild_id = '' \
+     THEN excluded.guild_id ELSE volumes.guild_id END, channel_id = CASE WHEN \
+     volumes.channel_id = '' THEN excluded.channel_id ELSE volumes.channel_id \
+     END, max_file_bytes = CASE WHEN volumes.max_file_bytes <= 0 THEN \
+     excluded.max_file_bytes ELSE volumes.max_file_bytes END"
+    [
+      d_text id;
+      d_text guild_id;
+      d_text channel_id;
+      d_int max_file_bytes;
+      d_float created_at;
+    ];
+  match get_volume c id with
+  | Some volume -> volume
+  | None -> raise (Error ("failed to upsert volume " ^ id))
+
 let pick_volume c =
   match
     query c
@@ -404,12 +445,39 @@ let insert_chunk c chunk =
       d_float chunk.created_at;
     ]
 
+let upsert_chunk c chunk =
+  execute c
+    "INSERT INTO chunks (id, plaintext_size, stored_size, codec, nonce, \
+     key_ref, flags, container_version, created_at) VALUES (?, ?, ?, ?, ?, ?, \
+     ?, ?, ?) ON CONFLICT(id) DO UPDATE SET plaintext_size = \
+     excluded.plaintext_size, stored_size = excluded.stored_size, codec = \
+     excluded.codec, nonce = excluded.nonce, key_ref = excluded.key_ref, flags \
+     = excluded.flags, container_version = excluded.container_version"
+    [
+      d_text chunk.id;
+      d_int chunk.plaintext_size;
+      d_int chunk.stored_size;
+      d_int (Codec.to_int chunk.codec);
+      d_text chunk.nonce;
+      d_text chunk.key_ref;
+      d_int chunk.flags;
+      d_int chunk.container_version;
+      d_float chunk.created_at;
+    ]
+
 let delete_chunk c id =
   execute c "DELETE FROM chunks WHERE id = ?" [ d_text id ]
 
 let add_chunk_ref c ~chunk_id ~object_id ~ordinal =
   execute c
     "INSERT INTO chunk_refs (chunk_id, object_id, ordinal) VALUES (?, ?, ?)"
+    [ d_text chunk_id; d_text object_id; d_int ordinal ]
+
+let upsert_chunk_ref c ~chunk_id ~object_id ~ordinal =
+  execute c
+    "INSERT INTO chunk_refs (chunk_id, object_id, ordinal) VALUES (?, ?, ?) \
+     ON CONFLICT(object_id, ordinal) DO UPDATE SET chunk_id = \
+     excluded.chunk_id"
     [ d_text chunk_id; d_text object_id; d_int ordinal ]
 
 let chunk_ref_count c chunk_id =
@@ -510,6 +578,34 @@ let insert_location c loc =
       d_int loc.frame_length;
     ]
 
+let upsert_location c loc =
+  execute c
+    "INSERT INTO locations (chunk_id, volume_id, channel_id, message_id, \
+     attachment_id, replica_index, verified_at, state, blob_name, pack_id, \
+     frame_offset, frame_length) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+     ON CONFLICT(chunk_id, volume_id, replica_index) DO UPDATE SET channel_id \
+     = excluded.channel_id, message_id = excluded.message_id, attachment_id = \
+     excluded.attachment_id, verified_at = excluded.verified_at, state = \
+     excluded.state, blob_name = excluded.blob_name, pack_id = \
+     excluded.pack_id, frame_offset = excluded.frame_offset, frame_length = \
+     excluded.frame_length"
+    [
+      d_text loc.chunk_id;
+      d_text loc.volume_id;
+      d_text loc.channel_id;
+      d_text loc.message_id;
+      d_text loc.attachment_id;
+      d_int loc.replica_index;
+      (match loc.verified_at with
+      | None -> Sqlite3.Data.NULL
+      | Some f -> d_float f);
+      d_text loc.state;
+      d_text loc.blob_name;
+      d_opt_text loc.pack_id;
+      d_int loc.frame_offset;
+      d_int loc.frame_length;
+    ]
+
 let delete_locations_for_chunk c chunk_id =
   execute c "DELETE FROM locations WHERE chunk_id = ?" [ d_text chunk_id ]
 
@@ -584,6 +680,28 @@ let insert_object c obj =
       d_float obj.created_at;
     ]
 
+let upsert_object c obj =
+  execute c
+    "INSERT INTO objects (id, owner, name, size, whole_hash, codec_summary, \
+     preview_ref, state, wrapped_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, \
+     ?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = CASE WHEN objects.owner = \
+     'local' THEN excluded.owner ELSE objects.owner END, name = \
+     excluded.name, size = excluded.size, whole_hash = excluded.whole_hash, \
+     codec_summary = excluded.codec_summary, state = excluded.state, \
+     wrapped_key = excluded.wrapped_key, created_at = excluded.created_at"
+    [
+      d_text obj.id;
+      d_text obj.owner;
+      d_text obj.name;
+      d_int obj.size;
+      d_text obj.whole_hash;
+      d_text obj.codec_summary;
+      d_opt_text obj.preview_ref;
+      d_text obj.state;
+      d_text obj.wrapped_key;
+      d_float obj.created_at;
+    ]
+
 let get_object c id =
   match
     query c
@@ -602,6 +720,7 @@ let list_objects c =
 let delete_object c id =
   with_tx c (fun () ->
       execute c "DELETE FROM chunk_refs WHERE object_id = ?" [ d_text id ];
+      execute c "DELETE FROM manifests WHERE object_id = ?" [ d_text id ];
       execute c "DELETE FROM objects WHERE id = ?" [ d_text id ];
       Sqlite3.changes c.db > 0)
 
@@ -763,6 +882,28 @@ let get_open_pack c volume_id =
   | [] -> None
   | row :: _ -> Some (pack_of_row row)
 
+let upsert_pack c pack =
+  execute c
+    "INSERT INTO packs (id, volume_id, blob_name, blob_location, sealed, \
+     member_count, total_bytes, blob_size, created_at, updated_at) VALUES (?, \
+     ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET volume_id = \
+     excluded.volume_id, blob_name = excluded.blob_name, blob_location = \
+     excluded.blob_location, sealed = excluded.sealed, member_count = \
+     excluded.member_count, total_bytes = excluded.total_bytes, blob_size = \
+     excluded.blob_size, updated_at = excluded.updated_at"
+    [
+      d_text pack.id;
+      d_text pack.volume_id;
+      d_text pack.blob_name;
+      d_text pack.blob_location;
+      d_bool pack.sealed;
+      d_int pack.member_count;
+      d_int pack.total_bytes;
+      d_int pack.blob_size;
+      d_float pack.created_at;
+      d_float pack.updated_at;
+    ]
+
 let insert_pack c pack =
   execute c
     "INSERT INTO packs (id, volume_id, blob_name, blob_location, sealed, \
@@ -853,6 +994,20 @@ let insert_pack_member c m =
       d_int m.frame_length;
     ]
 
+let upsert_pack_member c m =
+  execute c
+    "INSERT INTO pack_members (pack_id, chunk_id, ordinal, frame_offset, \
+     frame_length) VALUES (?, ?, ?, ?, ?) ON CONFLICT(pack_id, chunk_id) DO \
+     UPDATE SET ordinal = excluded.ordinal, frame_offset = excluded.frame_offset, \
+     frame_length = excluded.frame_length"
+    [
+      d_text m.pack_id;
+      d_text m.chunk_id;
+      d_int m.ordinal;
+      d_int m.frame_offset;
+      d_int m.frame_length;
+    ]
+
 let delete_pack_member c ~pack_id ~chunk_id =
   execute c "DELETE FROM pack_members WHERE pack_id = ? AND chunk_id = ?"
     [ d_text pack_id; d_text chunk_id ]
@@ -884,6 +1039,82 @@ let update_pack_counts c ~pack_id ~member_count ~total_bytes =
   execute c "UPDATE packs SET member_count = ?, total_bytes = ? WHERE id = ?"
     [ d_int member_count; d_int total_bytes; d_text pack_id ]
 
+
+type manifest = {
+  object_id : string;
+  volume_id : string;
+  channel_id : string;
+  message_id : string;
+  attachment_id : string;
+  blob_name : string;
+  created_at : float;
+}
+
+let manifest_columns =
+  "object_id, volume_id, channel_id, message_id, attachment_id, blob_name, \
+   created_at"
+
+let manifest_of_row row =
+  {
+    object_id = req_text row 0;
+    volume_id = req_text row 1;
+    channel_id = req_text row 2;
+    message_id = req_text row 3;
+    attachment_id = req_text row 4;
+    blob_name = req_text row 5;
+    created_at = req_float row 6;
+  }
+
+let insert_manifest c manifest =
+  execute c
+    "INSERT INTO manifests (object_id, volume_id, channel_id, message_id, \
+     attachment_id, blob_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    [
+      d_text manifest.object_id;
+      d_text manifest.volume_id;
+      d_text manifest.channel_id;
+      d_text manifest.message_id;
+      d_text manifest.attachment_id;
+      d_text manifest.blob_name;
+      d_float manifest.created_at;
+    ]
+
+let upsert_manifest c manifest =
+  execute c
+    "INSERT INTO manifests (object_id, volume_id, channel_id, message_id, \
+     attachment_id, blob_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON \
+     CONFLICT(object_id) DO UPDATE SET volume_id = excluded.volume_id, \
+     channel_id = excluded.channel_id, message_id = excluded.message_id, \
+     attachment_id = excluded.attachment_id, blob_name = excluded.blob_name, \
+     created_at = excluded.created_at"
+    [
+      d_text manifest.object_id;
+      d_text manifest.volume_id;
+      d_text manifest.channel_id;
+      d_text manifest.message_id;
+      d_text manifest.attachment_id;
+      d_text manifest.blob_name;
+      d_float manifest.created_at;
+    ]
+
+let get_manifest c object_id =
+  match
+    query c
+      ("SELECT " ^ manifest_columns ^ " FROM manifests WHERE object_id = ?")
+      [ d_text object_id ]
+  with
+  | [] -> None
+  | row :: _ -> Some (manifest_of_row row)
+
+let list_manifests c =
+  query c
+    ("SELECT " ^ manifest_columns ^ " FROM manifests ORDER BY created_at, \
+      object_id")
+    []
+  |> List.map manifest_of_row
+
+let delete_manifest c object_id =
+  execute c "DELETE FROM manifests WHERE object_id = ?" [ d_text object_id ]
 
 type user = {
   id : string;
