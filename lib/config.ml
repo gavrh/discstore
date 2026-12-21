@@ -24,6 +24,8 @@ type t = {
   session_ttl_seconds : float;
   cookie_secure : bool;
   bootstrap_admin : string option;
+  thumbnails_enabled : bool;
+  thumbnail_max_source_bytes : int;
 }
 
 let master_key_env = "DISCSTORE_MASTER_KEY"
@@ -39,6 +41,7 @@ let default_discord_timeout = 30.0
 let default_listen_address = "127.0.0.1"
 let default_listen_port = 8080
 let default_session_ttl_seconds = 7.0 *. 86400.0
+let default_thumbnail_max_source_bytes = 64 * 1024 * 1024
 let admin_password_env = "DISCSTORE_ADMIN_PASSWORD"
 
 let default ?(data_dir = "") ?(master_key = "") () =
@@ -66,6 +69,8 @@ let default ?(data_dir = "") ?(master_key = "") () =
     session_ttl_seconds = default_session_ttl_seconds;
     cookie_secure = false;
     bootstrap_admin = None;
+    thumbnails_enabled = true;
+    thumbnail_max_source_bytes = default_thumbnail_max_source_bytes;
   }
 
 let int_member name json default =
@@ -210,4 +215,15 @@ let load path =
       float_member "session_ttl_seconds" json default_session_ttl_seconds;
     cookie_secure = bool_member "cookie_secure" json false;
     bootstrap_admin = string_member_opt "bootstrap_admin" json;
+    thumbnails_enabled = bool_member "thumbnails_enabled" json true;
+    thumbnail_max_source_bytes =
+      (let value =
+         int_member "thumbnail_max_source_bytes" json
+           default_thumbnail_max_source_bytes
+       in
+       if value < 0 then
+         raise
+           (Error
+              "config field thumbnail_max_source_bytes must be non-negative");
+       value);
   }

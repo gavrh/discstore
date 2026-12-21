@@ -23,3 +23,16 @@
    DISCSTORE_MASTER_KEY
    00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
    (run %{dep:test_range.exe}))))
+
+(executable
+ (name test_preview)
+ (libraries discstore))
+
+(rule
+ (alias runtest)
+ (deps test_preview.exe ../bin/discstore.exe)
+ (action
+  (setenv
+   DISCSTORE_MASTER_KEY
+   00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+   (run %{dep:test_preview.exe} ../bin/discstore.exe))))

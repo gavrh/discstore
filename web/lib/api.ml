@@ -541,6 +541,28 @@ let get_object_metadata t principal id =
 let download_object t principal request id =
   Content.download t.backend principal request id
 
+let thumbnail_object t principal request id =
+  match Catalog.get_object (catalog t) id with
+  | None -> error_reply ~status:`Not_found "object not found"
+  | Some obj when not (can_access principal obj) ->
+      error_reply ~status:`Forbidden "forbidden"
+  | Some _ -> (
+      match Backend.get_preview t.backend id with
+      | None -> error_reply ~status:`Not_found "preview not found"
+      | Some data ->
+          let is_head = Http.Request.meth request = `HEAD in
+          {
+            status = `OK;
+            headers =
+              [
+                ("Content-Type", "image/webp");
+                ("Content-Length", string_of_int (String.length data));
+                ("X-Content-Type-Options", "nosniff");
+              ];
+            body = if is_head then "" else data;
+            stream = None;
+          })
+
 let delete_object t principal id =
   match Catalog.get_object (catalog t) id with
   | None -> error_reply ~status:`Not_found "object not found"
@@ -902,6 +924,10 @@ let dispatch t request body =
       match require_auth t headers with
       | Error reply -> reply
       | Ok principal -> download_object t principal request id)
+  | (`GET | `HEAD), [ "objects"; id; "thumb" ] -> (
+      match require_auth t headers with
+      | Error reply -> reply
+      | Ok principal -> thumbnail_object t principal request id)
   | `POST, [ "upload-sessions" ] -> (
       match require_auth t headers with
       | Error reply -> reply

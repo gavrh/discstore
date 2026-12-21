@@ -14,6 +14,8 @@ module type S = sig
     Catalog.volume
   val volumes : t -> Catalog.volume list
   val put : t -> name:string -> string -> Catalog.object_info
+  val put_preview : t -> object_id:string -> string -> Catalog.chunk
+  val get_preview : t -> string -> string option
   val get : t -> string -> string
   val range_slices : t -> string -> offset:int -> length:int -> string Seq.t
   val read_range : t -> string -> offset:int -> length:int -> string
@@ -67,6 +69,12 @@ let volumes (Pack { module_ = (module M); value; _ }) = M.volumes value
 
 let put (Pack { module_ = (module M); value; _ }) ~name data =
   M.put value ~name data
+
+let put_preview (Pack { module_ = (module M); value; _ }) ~object_id data =
+  M.put_preview value ~object_id data
+
+let get_preview (Pack { module_ = (module M); value; _ }) id =
+  M.get_preview value id
 
 let get (Pack { module_ = (module M); value; _ }) id = M.get value id
 

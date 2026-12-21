@@ -7,6 +7,7 @@ let stylesheet =
    table { border-collapse: collapse; }\n\
    th, td { text-align: left; padding: 0.2em 1em 0.2em 0; border-bottom: 1px solid #ccc; }\n\
    pre { white-space: pre-wrap; word-wrap: break-word; }\n\
+   img.thumb { max-width: 48px; max-height: 48px; vertical-align: middle; }\n\
    form.inline { display: inline; }\n"
 
 let reply ?(status = `OK) ?(headers = []) ~content_type body :
@@ -357,9 +358,17 @@ let list_page backend (principal : principal) params =
   let rows =
     objects
     |> List.map (fun (obj : Catalog.object_info) ->
+           let preview =
+             match obj.preview_ref with
+             | Some _ ->
+                 Printf.sprintf
+                   "<img class=\"thumb\" src=\"/objects/%s/thumb\" alt=\"%s\"> "
+                   (url_encode obj.id) (escape_html obj.name)
+             | None -> ""
+           in
            Printf.sprintf
-             "<tr><td><a href=\"/%s\">%s</a></td><td>%d bytes</td><td>%s</td><td>%s</td></tr>"
-             (url_encode obj.id) (escape_html obj.name) obj.size
+             "<tr><td>%s<a href=\"/%s\">%s</a></td><td>%d bytes</td><td>%s</td><td>%s</td></tr>"
+             preview (url_encode obj.id) (escape_html obj.name) obj.size
              (escape_html (Media.kind_label obj.name))
              (format_time obj.created_at))
     |> String.concat "\n"
