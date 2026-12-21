@@ -344,8 +344,8 @@ let upsert_volume c ~id ~guild_id ~channel_id ~max_file_bytes =
   let created_at = now () in
   execute c
     "INSERT INTO volumes (id, guild_id, channel_id, max_file_bytes, \
-     used_bytes, health, created_at) VALUES (?, ?, ?, ?, 0, 'healthy', ?) \
-     ON CONFLICT(id) DO UPDATE SET guild_id = CASE WHEN volumes.guild_id = '' \
+     used_bytes, health, created_at) VALUES (?, ?, ?, ?, 0, 'healthy', ?) ON \
+     CONFLICT(id) DO UPDATE SET guild_id = CASE WHEN volumes.guild_id = '' \
      THEN excluded.guild_id ELSE volumes.guild_id END, channel_id = CASE WHEN \
      volumes.channel_id = '' THEN excluded.channel_id ELSE volumes.channel_id \
      END, max_file_bytes = CASE WHEN volumes.max_file_bytes <= 0 THEN \
@@ -475,9 +475,8 @@ let add_chunk_ref c ~chunk_id ~object_id ~ordinal =
 
 let upsert_chunk_ref c ~chunk_id ~object_id ~ordinal =
   execute c
-    "INSERT INTO chunk_refs (chunk_id, object_id, ordinal) VALUES (?, ?, ?) \
-     ON CONFLICT(object_id, ordinal) DO UPDATE SET chunk_id = \
-     excluded.chunk_id"
+    "INSERT INTO chunk_refs (chunk_id, object_id, ordinal) VALUES (?, ?, ?) ON \
+     CONFLICT(object_id, ordinal) DO UPDATE SET chunk_id = excluded.chunk_id"
     [ d_text chunk_id; d_text object_id; d_int ordinal ]
 
 let chunk_ref_count c chunk_id =
@@ -611,8 +610,26 @@ let delete_locations_for_chunk c chunk_id =
 
 let update_pack_locations c ~pack_id ~blob_location ~blob_name =
   execute c
-    "UPDATE locations SET attachment_id = ?, blob_name = ? WHERE pack_id = ?"
+    "UPDATE locations SET attachment_id = ?, blob_name = ? WHERE pack_id = ? \
+     AND replica_index = 0"
     [ d_text blob_location; d_text blob_name; d_text pack_id ]
+
+let update_pack_replica_locations c ~pack_id ~replica_index ~volume_id
+    ~channel_id ~message_id ~blob_location ~blob_name ~verified_at =
+  execute c
+    "UPDATE locations SET volume_id = ?, channel_id = ?, message_id = ?, \
+     attachment_id = ?, blob_name = ?, verified_at = ?, state = 'present' \
+     WHERE pack_id = ? AND replica_index = ?"
+    [
+      d_text volume_id;
+      d_text channel_id;
+      d_text message_id;
+      d_text blob_location;
+      d_text blob_name;
+      d_float verified_at;
+      d_text pack_id;
+      d_int replica_index;
+    ]
 
 let mark_location_missing c ~chunk_id ~volume_id ~replica_index =
   execute c
@@ -685,10 +702,10 @@ let upsert_object c obj =
     "INSERT INTO objects (id, owner, name, size, whole_hash, codec_summary, \
      preview_ref, state, wrapped_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, \
      ?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = CASE WHEN objects.owner = \
-     'local' THEN excluded.owner ELSE objects.owner END, name = \
-     excluded.name, size = excluded.size, whole_hash = excluded.whole_hash, \
-     codec_summary = excluded.codec_summary, state = excluded.state, \
-     wrapped_key = excluded.wrapped_key, created_at = excluded.created_at"
+     'local' THEN excluded.owner ELSE objects.owner END, name = excluded.name, \
+     size = excluded.size, whole_hash = excluded.whole_hash, codec_summary = \
+     excluded.codec_summary, state = excluded.state, wrapped_key = \
+     excluded.wrapped_key, created_at = excluded.created_at"
     [
       d_text obj.id;
       d_text obj.owner;
@@ -998,8 +1015,8 @@ let upsert_pack_member c m =
   execute c
     "INSERT INTO pack_members (pack_id, chunk_id, ordinal, frame_offset, \
      frame_length) VALUES (?, ?, ?, ?, ?) ON CONFLICT(pack_id, chunk_id) DO \
-     UPDATE SET ordinal = excluded.ordinal, frame_offset = excluded.frame_offset, \
-     frame_length = excluded.frame_length"
+     UPDATE SET ordinal = excluded.ordinal, frame_offset = \
+     excluded.frame_offset, frame_length = excluded.frame_length"
     [
       d_text m.pack_id;
       d_text m.chunk_id;
@@ -1038,7 +1055,6 @@ let pack_live_bytes c pack_id =
 let update_pack_counts c ~pack_id ~member_count ~total_bytes =
   execute c "UPDATE packs SET member_count = ?, total_bytes = ? WHERE id = ?"
     [ d_int member_count; d_int total_bytes; d_text pack_id ]
-
 
 type manifest = {
   object_id : string;
@@ -1108,8 +1124,8 @@ let get_manifest c object_id =
 
 let list_manifests c =
   query c
-    ("SELECT " ^ manifest_columns ^ " FROM manifests ORDER BY created_at, \
-      object_id")
+    ("SELECT " ^ manifest_columns
+   ^ " FROM manifests ORDER BY created_at, object_id")
     []
   |> List.map manifest_of_row
 
@@ -1151,7 +1167,9 @@ let add_user c ~id ~username ~password_hash ~role =
 
 let get_user c id =
   match
-    query c ("SELECT " ^ user_columns ^ " FROM users WHERE id = ?") [ d_text id ]
+    query c
+      ("SELECT " ^ user_columns ^ " FROM users WHERE id = ?")
+      [ d_text id ]
   with
   | [] -> None
   | row :: _ -> Some (user_of_row row)
@@ -1289,8 +1307,7 @@ let get_api_key_by_hash c key_hash =
 
 let list_api_keys c =
   query c
-    ("SELECT " ^ api_key_columns
-   ^ " FROM api_keys ORDER BY created_at, id")
+    ("SELECT " ^ api_key_columns ^ " FROM api_keys ORDER BY created_at, id")
     []
   |> List.map api_key_of_row
 
@@ -1345,16 +1362,14 @@ let insert_upload_session c session =
 let get_upload_session c id =
   match
     query c
-      ("SELECT " ^ upload_session_columns
-     ^ " FROM upload_sessions WHERE id = ?")
+      ("SELECT " ^ upload_session_columns ^ " FROM upload_sessions WHERE id = ?")
       [ d_text id ]
   with
   | [] -> None
   | row :: _ -> Some (upload_session_of_row row)
 
 let update_upload_session_offset c ~id ~acknowledged_offset =
-  execute c
-    "UPDATE upload_sessions SET acknowledged_offset = ? WHERE id = ?"
+  execute c "UPDATE upload_sessions SET acknowledged_offset = ? WHERE id = ?"
     [ d_int acknowledged_offset; d_text id ]
 
 let delete_upload_session c id =
@@ -1408,5 +1423,6 @@ let stats c =
     stat_chunks = scalar "SELECT COUNT(*) FROM chunks";
     stat_locations = scalar "SELECT COUNT(*) FROM locations";
     stat_object_bytes = scalar "SELECT COALESCE(SUM(size), 0) FROM objects";
-    stat_stored_bytes = scalar "SELECT COALESCE(SUM(stored_size), 0) FROM chunks";
+    stat_stored_bytes =
+      scalar "SELECT COALESCE(SUM(stored_size), 0) FROM chunks";
   }
