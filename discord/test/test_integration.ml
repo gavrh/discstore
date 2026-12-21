@@ -88,6 +88,9 @@ let test_config_defaults_and_discord () =
   check "config default discord endpoint"
     (config.discord_endpoint = None)
     "endpoint default";
+  check "config default discord channels"
+    (config.discord_channels = [])
+    "channels default";
   let path =
     write_config dir
       [
@@ -97,6 +100,8 @@ let test_config_defaults_and_discord () =
         ("discord_url_refresh_margin", `Float 120.5);
         ("discord_timeout", `Int 12);
         ("discord_endpoint", `String "http://127.0.0.1:9999");
+        ("discord_channels", `List [ `String "chan1"; `String "chan2" ]);
+        ("discord_guild_id", `String "guild1");
       ]
   in
   let config = Config.load path in
@@ -109,6 +114,10 @@ let test_config_defaults_and_discord () =
   check "config discord endpoint"
     (config.discord_endpoint = Some "http://127.0.0.1:9999")
     "endpoint";
+  check "config discord channels"
+    (config.discord_channels = [ "chan1"; "chan2" ])
+    "channels";
+  check_equal "config discord guild" config.discord_guild_id "guild1";
   let invalid_path =
     write_config dir
       [ ("data_dir", `String dir); ("backend", `String "other") ]

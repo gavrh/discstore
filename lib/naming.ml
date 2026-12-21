@@ -1,4 +1,4 @@
-type kind = Chunk | Pack
+type kind = Chunk | Pack | Manifest
 
 type t = {
   kind : kind;
@@ -8,8 +8,13 @@ type t = {
   flags : int;
 }
 
-let kind_of_string = function "c" -> Some Chunk | "p" -> Some Pack | _ -> None
-let string_of_kind = function Chunk -> "c" | Pack -> "p"
+let kind_of_string = function
+  | "c" -> Some Chunk
+  | "p" -> Some Pack
+  | "m" -> Some Manifest
+  | _ -> None
+
+let string_of_kind = function Chunk -> "c" | Pack -> "p" | Manifest -> "m"
 
 let is_hex_char c =
   (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')

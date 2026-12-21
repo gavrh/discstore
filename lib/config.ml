@@ -17,6 +17,8 @@ type t = {
   discord_url_refresh_margin : float;
   discord_timeout : float;
   discord_endpoint : string option;
+  discord_channels : string list;
+  discord_guild_id : string;
   listen_address : string;
   listen_port : int;
   session_ttl_seconds : float;
@@ -57,6 +59,8 @@ let default ?(data_dir = "") ?(master_key = "") () =
     discord_url_refresh_margin = default_discord_url_refresh_margin;
     discord_timeout = default_discord_timeout;
     discord_endpoint = None;
+    discord_channels = [];
+    discord_guild_id = "";
     listen_address = default_listen_address;
     listen_port = default_listen_port;
     session_ttl_seconds = default_session_ttl_seconds;
@@ -89,6 +93,25 @@ let string_member_opt name json =
   | `Null -> None
   | `String s -> Some s
   | _ -> raise (Error (Printf.sprintf "config field %s must be a string" name))
+
+let string_list_member name json =
+  match Yojson.Basic.Util.member name json with
+  | `Null -> []
+  | `List items ->
+      List.map
+        (function
+          | `String s when s <> "" -> s
+          | _ ->
+              raise
+                (Error
+                   (Printf.sprintf
+                      "config field %s must be a list of non-empty strings"
+                      name)))
+        items
+  | _ ->
+      raise
+        (Error
+           (Printf.sprintf "config field %s must be a list of strings" name))
 
 let load path =
   let json =
@@ -173,6 +196,11 @@ let load path =
          raise (Error "config field discord_timeout must be positive");
        value);
     discord_endpoint = string_member_opt "discord_endpoint" json;
+    discord_channels = string_list_member "discord_channels" json;
+    discord_guild_id =
+      (match string_member_opt "discord_guild_id" json with
+      | Some s -> s
+      | None -> "");
     listen_address =
       (match string_member_opt "listen_address" json with
       | Some s -> s
