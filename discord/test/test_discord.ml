@@ -683,7 +683,7 @@ let test_5xx_retry_and_poison () =
           poisoned := true;
           Respond
             (json_error_response 400
-               {|{"message":"Invalid Form Body","code":50035}|})
+               {|{"message":"Invalid file uploaded","code":50046}|})
         end
         else Continue);
   let before = List.length (Fake_discord.requests fake) in
@@ -717,6 +717,106 @@ let test_5xx_retry_and_poison () =
   check "quarantine no request"
     (List.length (Fake_discord.requests fake) - before = 1)
     "quarantined should not hit network"
+
+let test_request_4xx_not_quarantined () =
+  with_fake @@ fun ~sw ~net ~clock fake ->
+  with_temp_catalog "request-4xx" @@ fun catalog ->
+  let volume =
+    Catalog.add_volume catalog ~id:"vol1" ~guild_id:"g1" ~channel_id:"chan1"
+      ~max_file_bytes:1000
+  in
+  let rejected = ref false in
+  fake.Fake_discord.intercept <-
+    Some
+      (fun info ->
+        if
+          info.Fake_discord.method_ = "POST"
+          && info.path = "/channels/chan1/messages"
+          && not !rejected
+        then begin
+          rejected := true;
+          Respond
+            (json_error_response 400
+               {|{"message":"Invalid Form Body","code":50035,"errors":{"nonce":{"_errors":[{"code":"NONCE_TYPE_TOO_LONG","message":"Must be 25 or fewer in length."}]}}}|})
+        end
+        else Continue);
+  let backend =
+    create_backend ~sw ~net ~clock ~catalog ~volume_id:volume.id fake ()
+  in
+  let name = name_of 1800 in
+  let data = "not-poisoned" in
+  (match put_result backend ~name ~data with
+  | Error (Http_4xx { status = 400; code = Some 50035; _ }) -> ()
+  | Error error ->
+      fail "request 4xx not quarantined"
+        ("expected Http_4xx, got " ^ error_to_string error)
+  | Ok _ -> fail "request 4xx not quarantined" "expected rejection");
+  check "request 4xx leaves no quarantine"
+    (Url_cache.quarantined backend.cache ~name = None)
+    "request-level 400 must not quarantine";
+  let location =
+    put_result backend ~name ~data |> ok_result "request 4xx retry"
+  in
+  check_equal "request 4xx retry roundtrip"
+    (get_result backend ~location |> ok_result "request 4xx retry get")
+    data;
+  check "request 4xx retry message count"
+    (Fake_discord.message_count fake = 1)
+    "retry should upload one message"
+
+let test_clear_quarantine () =
+  with_fake @@ fun ~sw ~net ~clock fake ->
+  with_temp_catalog "clear-quarantine" @@ fun catalog ->
+  let volume =
+    Catalog.add_volume catalog ~id:"vol1" ~guild_id:"g1" ~channel_id:"chan1"
+      ~max_file_bytes:1000
+  in
+  let backend =
+    create_backend ~sw ~net ~clock ~catalog ~volume_id:volume.id fake ()
+  in
+  let name1 = name_of 1900 in
+  let name2 = name_of 1901 in
+  Url_cache.quarantine backend.cache ~name:name1 ~reason:"legacy";
+  Url_cache.quarantine backend.cache ~name:name2 ~reason:"legacy";
+  (match put_result backend ~name:name1 ~data:"one" with
+  | Error (Quarantined { name; reason }) when name = name1 && reason = "legacy"
+    ->
+      ()
+  | Error error ->
+      fail "clear quarantine blocked"
+        ("expected Quarantined, got " ^ error_to_string error)
+  | Ok _ -> fail "clear quarantine blocked" "expected Quarantined");
+  check "clear quarantine one count"
+    (Discord_backend.clear_quarantine ~name:name1 backend = 1)
+    "one entry cleared";
+  check "clear quarantine one removed"
+    (Url_cache.quarantined backend.cache ~name:name1 = None)
+    "cleared name should no longer be quarantined";
+  check "clear quarantine keeps other"
+    (Url_cache.quarantined backend.cache ~name:name2 = Some "legacy")
+    "other name should remain quarantined";
+  let location1 =
+    put_result backend ~name:name1 ~data:"one"
+    |> ok_result "clear quarantine upload one"
+  in
+  check_equal "clear quarantine one roundtrip"
+    (get_result backend ~location:location1
+    |> ok_result "clear quarantine get one")
+    "one";
+  check "clear quarantine all count"
+    (Discord_backend.clear_quarantine backend = 1)
+    "remaining entry cleared";
+  check "clear quarantine all removed"
+    (Url_cache.quarantined backend.cache ~name:name2 = None)
+    "all names should be clear";
+  let location2 =
+    put_result backend ~name:name2 ~data:"two"
+    |> ok_result "clear quarantine upload two"
+  in
+  check_equal "clear quarantine two roundtrip"
+    (get_result backend ~location:location2
+    |> ok_result "clear quarantine get two")
+    "two"
 
 let test_url_cache_refresh_and_deleted_message () =
   with_fake @@ fun ~sw ~net ~clock fake ->
@@ -1045,6 +1145,8 @@ let () =
   run "413_shrink" test_413_shrink;
   run "unauthorized" test_unauthorized;
   run "5xx_retry_and_poison" test_5xx_retry_and_poison;
+  run "request_4xx_not_quarantined" test_request_4xx_not_quarantined;
+  run "clear_quarantine" test_clear_quarantine;
   run "url_cache_refresh_and_deleted_message"
     test_url_cache_refresh_and_deleted_message;
   run "url_cache_persistence_and_margin" test_url_cache_persistence_and_margin;

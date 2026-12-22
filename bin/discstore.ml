@@ -9,6 +9,7 @@ let usage () =
     \  ls\n\
     \  stat <object-id>\n\
     \  rm <object-id>\n\
+    \  quarantine clear [--name NAME]\n\
     \  volume add [volume-id] [--guild ID] [--channel ID] [--max-file-bytes N]\n\
     \  volume ls\n\
     \  usage\n\
@@ -189,6 +190,19 @@ let cmd_rm store args =
   | _, [ id ] ->
       Backend.remove store id;
       print_endline id
+  | _ -> usage ()
+
+let cmd_quarantine store args =
+  match parse_options [ "--name" ] args with
+  | opts, [ "clear" ] ->
+      let name = List.assoc_opt "--name" opts in
+      let cache =
+        Discstore_discord.Url_cache.create (Some (Backend.catalog store))
+      in
+      let cleared =
+        Discstore_discord.Url_cache.clear_quarantine cache ?name ()
+      in
+      Printf.printf "quarantine: cleared %d\n" cleared
   | _ -> usage ()
 
 let cmd_volume store args =
@@ -405,6 +419,7 @@ let () =
     | "ls" :: rest -> run (fun store -> cmd_ls store rest)
     | "stat" :: rest -> run (fun store -> cmd_stat store rest)
     | "rm" :: rest -> run (fun store -> cmd_rm store rest)
+    | "quarantine" :: rest -> run (fun store -> cmd_quarantine store rest)
     | "volume" :: rest -> run (fun store -> cmd_volume store rest)
     | "fsck" :: rest -> run (fun store -> cmd_fsck store rest)
     | "scrub" :: rest -> run (fun store -> cmd_scrub store rest)

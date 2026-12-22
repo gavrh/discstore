@@ -277,3 +277,45 @@ let quarantined t ~name =
       | [] -> None
       | row :: _ -> Some (Discstore.Catalog.req_text row 0))
   | None -> Hashtbl.find_opt t.quarantined name
+
+let clear_quarantine t ?name () =
+  match t.catalog with
+  | Some catalog ->
+      let count =
+        match name with
+        | Some name -> (
+            match
+              Discstore.Catalog.query catalog
+                "SELECT COUNT(*) FROM discord_quarantine WHERE blob_name = ?"
+                [ Discstore.Catalog.d_text name ]
+            with
+            | row :: _ -> Discstore.Catalog.req_int row 0
+            | [] -> 0)
+        | None -> (
+            match
+              Discstore.Catalog.query catalog
+                "SELECT COUNT(*) FROM discord_quarantine" []
+            with
+            | row :: _ -> Discstore.Catalog.req_int row 0
+            | [] -> 0)
+      in
+      (match name with
+      | Some name ->
+          Discstore.Catalog.execute catalog
+            "DELETE FROM discord_quarantine WHERE blob_name = ?"
+            [ Discstore.Catalog.d_text name ]
+      | None ->
+          Discstore.Catalog.execute catalog "DELETE FROM discord_quarantine" []);
+      count
+  | None -> (
+      match name with
+      | Some name ->
+          if Hashtbl.mem t.quarantined name then begin
+            Hashtbl.remove t.quarantined name;
+            1
+          end
+          else 0
+      | None ->
+          let count = Hashtbl.length t.quarantined in
+          Hashtbl.clear t.quarantined;
+          count)
