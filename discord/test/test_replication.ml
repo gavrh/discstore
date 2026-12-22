@@ -9,6 +9,10 @@ let check name condition msg = if not condition then fail name msg
 let check_equal name a b =
   if a <> b then fail name (Printf.sprintf "expected %S, got %S" b a)
 
+let check_int name actual expected =
+  if actual <> expected then
+    fail name (Printf.sprintf "expected %d, got %d" expected actual)
+
 let run name f =
   incr tests_run;
   try f () with exn -> fail name ("uncaught " ^ Printexc.to_string exn)
@@ -406,11 +410,81 @@ let test_rebuild_with_replicas () =
             (primary_pack = [ "chan1" ])
             (String.concat "," primary_pack)))
 
+let replica_volume_used store =
+  match
+    List.find_opt
+      (fun (volume : Catalog.volume) -> volume.channel_id = "chan2")
+      (Backend.volumes store)
+  with
+  | Some volume -> volume.used_bytes
+  | None -> -1
+
+let test_missing_replica_usage () =
+  with_store "usage" @@ fun ~sw:_ ~net:_ ~clock:_ ~config:_ fake store ->
+  let fail_replica () =
+    fake.Fake_discord.intercept <-
+      Some
+        (fun info ->
+          if
+            info.Fake_discord.method_ = "POST"
+            && info.path = "/channels/chan2/messages"
+          then
+            Respond
+              {
+                status = 403;
+                body = {|{"message":"Missing Access","code":50001}|};
+                headers = [ ("content-type", "application/json") ];
+              }
+          else Continue)
+  in
+  fail_replica ();
+  let uncharged =
+    Backend.put store ~name:"uncharged.bin" (pseudo_random_bytes 8_000)
+  in
+  check_int "failed replica not counted" (replica_volume_used store) 0;
+  Backend.remove store uncharged.id;
+  ignore (Backend.gc ~grace:0.0 store);
+  check_int "removing never-uploaded replica keeps usage at zero"
+    (replica_volume_used store)
+    0;
+  fake.Fake_discord.intercept <- None;
+  let charged =
+    Backend.put store ~name:"charged.bin" (pseudo_random_bytes 8_000)
+  in
+  let charged_chunk = List.hd (object_chunks store charged) in
+  let charged_bytes = replica_volume_used store in
+  check_int "uploaded replica counted" charged_bytes charged_chunk.stored_size;
+  fail_replica ();
+  let repaired_obj =
+    Backend.put store ~name:"repaired.bin" (pseudo_random_bytes 8_000)
+  in
+  let repaired_chunk = List.hd (object_chunks store repaired_obj) in
+  check_int "second failed replica not counted"
+    (replica_volume_used store)
+    charged_bytes;
+  fake.Fake_discord.intercept <- None;
+  let repair = Backend.repair store in
+  check "usage replica repaired"
+    (repair.repaired = [ (repaired_chunk.id, 1) ] && repair.unrecoverable = [])
+    (Printf.sprintf "repaired=%d unrecoverable=%d"
+       (List.length repair.repaired)
+       (List.length repair.unrecoverable));
+  let total = charged_bytes + repaired_chunk.stored_size in
+  check_int "repair counts filled replica bytes"
+    (replica_volume_used store)
+    total;
+  Backend.remove store repaired_obj.id;
+  ignore (Backend.gc ~grace:0.0 store);
+  check_int "removing filled replica frees its bytes"
+    (replica_volume_used store)
+    charged_bytes
+
 let () =
   run "disabled_by_default" test_disabled_by_default;
   run "standalone_replica" test_standalone_replica;
   run "replica_write_failure" test_replica_write_failure;
   run "packed_replica" test_packed_replica;
+  run "missing_replica_usage" test_missing_replica_usage;
   run "rebuild_with_replicas" test_rebuild_with_replicas;
   if !failures <> [] then begin
     List.rev !failures
