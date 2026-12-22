@@ -522,7 +522,10 @@ module Make (B : Blob_store.S) = struct
             Catalog.with_tx t.catalog (fun () ->
                 List.iter
                   (fun (loc : Catalog.location) ->
-                    if loc.pack_id = None || loc.replica_index > 0 then
+                    if
+                      (loc.pack_id = None || loc.replica_index > 0)
+                      && not (loc.replica_index > 0 && loc.attachment_id = "")
+                    then
                       Catalog.update_volume_used t.catalog ~id:loc.volume_id
                         ~delta:(-loc.frame_length))
                   (Catalog.get_locations t.catalog id);
@@ -654,7 +657,10 @@ module Make (B : Blob_store.S) = struct
             Catalog.with_tx t.catalog (fun () ->
                 List.iter
                   (fun (loc : Catalog.location) ->
-                    if loc.pack_id = None || loc.replica_index > 0 then
+                    if
+                      (loc.pack_id = None || loc.replica_index > 0)
+                      && not (loc.replica_index > 0 && loc.attachment_id = "")
+                    then
                       Catalog.update_volume_used t.catalog ~id:loc.volume_id
                         ~delta:(-loc.frame_length))
                   (Catalog.get_locations t.catalog id);
@@ -1039,7 +1045,9 @@ module Make (B : Blob_store.S) = struct
                     Catalog.delete_pack_member t.catalog ~pack_id:pid
                       ~chunk_id:chunk.id;
                     Hashtbl.replace affected_packs pid ()
-                | _ -> add_freed loc.volume_id loc.frame_length)
+                | _ ->
+                    if not (loc.replica_index > 0 && loc.attachment_id = "")
+                    then add_freed loc.volume_id loc.frame_length)
               (Catalog.get_locations t.catalog chunk.id);
             Catalog.delete_locations_for_chunk t.catalog chunk.id;
             Catalog.delete_chunk t.catalog chunk.id)
@@ -1368,6 +1376,9 @@ module Make (B : Blob_store.S) = struct
                             ~total_bytes:
                               (Catalog.pack_live_bytes t.catalog pack_id)
                     | _ -> ());
+                    if bad.replica_index > 0 && bad.attachment_id = "" then
+                      Catalog.update_volume_used t.catalog ~id:bad.volume_id
+                        ~delta:bad.frame_length;
                     repaired := (chunk.id, bad.replica_index) :: !repaired)
               with exn ->
                 unrecoverable :=
