@@ -250,8 +250,8 @@ let read_body ?(max_bytes = json_body_max_bytes) request body =
   with
   | Eio.Buf_read.Buffer_limit_exceeded -> Error body_too_large
   | exn ->
-      Printf.eprintf "request body read failed: %s\n%!"
-        (Printexc.to_string exn);
+      Log.error "request_body_read_failed"
+        [ ("error", `String (Printexc.to_string exn)) ];
       Error "failed to read request body"
 
 let parse_json data =
@@ -433,7 +433,7 @@ let upload_error message =
   else error_reply ~status:`Bad_request message
 
 let internal_error message =
-  Printf.eprintf "internal error: %s\n%!" message;
+  Log.error "internal_error" [ ("error", `String message) ];
   error_reply ~status:`Internal_server_error "internal server error"
 
 let store_error_reply exn =
@@ -875,12 +875,64 @@ let admin_usage t _principal =
          ("total_used_bytes", `Int total);
        ])
 
+let metrics_samples t =
+  let stats = Catalog.stats (catalog t) in
+  let usage = Usage.compute (catalog t) in
+  let gauge ?labels name help value =
+    Metrics.sample ?labels ~help Metrics.Gauge name (float_of_int value)
+  in
+  [
+    gauge "discstore_objects" "Objects in the catalog" stats.stat_objects;
+    gauge "discstore_chunks" "Chunks in the catalog" stats.stat_chunks;
+    gauge "discstore_locations" "Chunk locations in the catalog"
+      stats.stat_locations;
+    gauge "discstore_object_bytes" "Logical bytes of all objects"
+      stats.stat_object_bytes;
+    gauge "discstore_stored_bytes" "Stored (compressed, encrypted) chunk bytes"
+      stats.stat_stored_bytes;
+    gauge "discstore_used_bytes_total"
+      "Bytes stored across all volumes, replicas included"
+      usage.total_used_bytes;
+    gauge "discstore_volumes_unhealthy" "Volumes not marked healthy"
+      usage.unhealthy;
+  ]
+  @ List.concat_map
+      (fun (volume : Catalog.volume) ->
+        let labels =
+          [ ("volume", volume.id); ("guild", volume.guild_id) ]
+        in
+        [
+          gauge ~labels "discstore_volume_used_bytes"
+            "Bytes stored per volume" volume.used_bytes;
+          gauge ~labels "discstore_volume_healthy"
+            "1 when the volume is healthy, 0 otherwise"
+            (if volume.health = "healthy" then 1 else 0);
+        ])
+      usage.volumes
+  @ List.map
+      (fun (guild, used) ->
+        gauge ~labels:[ ("guild", guild) ] "discstore_guild_used_bytes"
+          "Bytes stored per guild" used)
+      usage.guilds
+
+let metrics t _principal =
+  {
+    status = `OK;
+    headers = [ ("Content-Type", "text/plain; version=0.0.4; charset=utf-8") ];
+    body = Metrics.render (metrics_samples t);
+    stream = None;
+  }
+
 let dispatch t request body =
   let _path, segments, params = parse_resource request in
   let meth = Http.Request.meth request in
   let headers = Http.Request.headers request in
   match (meth, segments) with
   | `GET, [ "status" ] -> json_reply (`Assoc [ ("status", `String "ok") ])
+  | `GET, [ "metrics" ] -> (
+      match require_admin t headers with
+      | Error reply -> reply
+      | Ok principal -> metrics t principal)
   | `POST, [ "login" ] ->
       let content_type =
         Option.value ~default:"" (Http.Header.get headers "content-type")
@@ -994,15 +1046,27 @@ let handle t request body =
       internal_error msg
   | exn -> internal_error (Printexc.to_string exn)
 
+(* Only method, path (no query string), status and duration are logged. *)
+let log_request ~meth ~path ~status ~elapsed_ms =
+  Metrics.incr
+    ~labels:[ ("status", string_of_int status) ]
+    ~help:"HTTP requests by status" "discstore_http_requests_total";
+  Log.info "http_request"
+    [
+      ("method", `String (Http.Method.to_string meth));
+      ("path", `String path);
+      ("status", `Int status);
+      ("duration_ms", `Float (Float.round (elapsed_ms *. 10.0) /. 10.0));
+    ]
+
 let make_server t =
   let callback _conn request body =
     let started = Unix.gettimeofday () in
     let reply = handle t request body in
     let path = path_of_resource (Http.Request.resource request) in
     let elapsed_ms = (Unix.gettimeofday () -. started) *. 1000.0 in
-    Printf.eprintf "%s %s -> %d (%.1fms)\n%!"
-      (Http.Method.to_string (Http.Request.meth request))
-      path (Http.Status.to_int reply.status) elapsed_ms;
+    log_request ~meth:(Http.Request.meth request) ~path
+      ~status:(Http.Status.to_int reply.status) ~elapsed_ms;
     match reply.stream with
     | Some source ->
         Cohttp_eio.Server.respond

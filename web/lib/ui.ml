@@ -415,11 +415,55 @@ let list_page backend (principal : principal) params =
      <p><input type=\"file\" name=\"file\"> <button type=\"submit\">Upload</button></p>\n\
      </form>"
   in
+  let admin_link =
+    if principal.user.role = "admin" then
+      "\n<p><a href=\"/admin\">Usage and volumes</a></p>"
+    else ""
+  in
   html_reply
     (page ~user:principal.user ~title:"Objects - discstore"
        (Printf.sprintf
-          "<p>%s</p>\n%s\n%s\n%s"
-          count table nav_links upload_form))
+          "<p>%s</p>\n%s\n%s\n%s%s"
+          count table nav_links upload_form admin_link))
+
+let admin_page backend (principal : principal) =
+  let usage = Usage.compute (Backend.catalog backend) in
+  let volume_rows =
+    usage.volumes
+    |> List.map (fun (volume : Catalog.volume) ->
+           let health =
+             if volume.health = "healthy" then "healthy"
+             else
+               Printf.sprintf "<strong>%s</strong>" (escape_html volume.health)
+           in
+           Printf.sprintf
+             "<tr><td>%s</td><td>%s</td><td>%s</td><td>%d bytes</td><td>%s</td></tr>"
+             (escape_html volume.id)
+             (escape_html (Usage.display_id volume.guild_id))
+             (escape_html (Usage.display_id volume.channel_id))
+             volume.used_bytes health)
+    |> String.concat "\n"
+  in
+  let guild_rows =
+    usage.guilds
+    |> List.map (fun (guild, used) ->
+           Printf.sprintf "<tr><td>%s</td><td>%d bytes</td></tr>"
+             (escape_html (Usage.display_id guild))
+             used)
+    |> String.concat "\n"
+  in
+  html_reply
+    (page ~user:principal.user ~title:"Admin - discstore"
+       (Printf.sprintf
+          "<p><a href=\"/\">Objects</a></p>\n<h2>Volumes</h2>\n\
+           <p>%d unhealthy</p>\n\
+           <table>\n<thead><tr><th>Volume</th><th>Guild</th><th>Channel</th>\
+           <th>Used</th><th>Health</th></tr></thead>\n<tbody>\n%s\n</tbody>\n</table>\n\
+           <h2>Guilds</h2>\n\
+           <table>\n<thead><tr><th>Guild</th><th>Used</th></tr></thead>\n\
+           <tbody>\n%s\n</tbody>\n</table>\n\
+           <p>Total: %d bytes</p>"
+          usage.unhealthy volume_rows guild_rows usage.total_used_bytes))
 
 let object_page backend (principal : principal) id =
   let catalog = Backend.catalog backend in
@@ -646,6 +690,13 @@ let handle ~config ~backend request body : Web_response.reply =
   | (`GET | `HEAD), [ id; "content" ] ->
       require_principal (fun principal ->
           Content.download backend principal request id)
+  | `GET, [ "admin" ] ->
+      require_principal (fun principal ->
+          if principal.user.role = "admin" then admin_page backend principal
+          else
+            html_reply ~status:`Forbidden
+              (page ~user:principal.user ~title:"Forbidden - discstore"
+                 "<p>Admin required.</p>"))
   | `GET, [ id ] ->
       require_principal (fun principal -> object_page backend principal id)
   | _ ->

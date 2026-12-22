@@ -10,12 +10,15 @@ let usage () =
     \  stat <object-id>\n\
     \  rm <object-id>\n\
     \  volume add [volume-id] [--guild ID] [--channel ID] [--max-file-bytes N]\n\
+    \  volume ls\n\
+    \  usage\n\
     \  fsck\n\
     \  scrub [--checksum]\n\
     \  repair\n\
     \  rebuild [--channel ID]...\n\
     \  gc [--grace SECONDS]\n\
-    \  thumbs [--limit N]";
+    \  thumbs [--limit N]\n\
+    \  maintain [--all | --task scrub|gc|thumbs]...";
   exit 2
 
 let split_config args =
@@ -203,6 +206,69 @@ let cmd_volume store args =
         Backend.volume_add store ?id ~guild_id ~channel_id ?max_file_bytes ()
       in
       print_endline volume.id
+  | ([] | [ "ls" ]) ->
+      print_endline "volume\tguild\tchannel\tmax_file_bytes\tused_bytes\thealth";
+      Backend.volumes store
+      |> List.iter (fun (volume : Catalog.volume) ->
+          Printf.printf "%s\t%s\t%s\t%d\t%d\t%s\n" volume.id
+            (Usage.display_id volume.guild_id)
+            (Usage.display_id volume.channel_id)
+            volume.max_file_bytes volume.used_bytes volume.health)
+  | _ -> usage ()
+
+let cmd_usage store args =
+  match parse_options [] args with
+  | _, [] -> print_string (Usage.to_text (Usage.compute (Backend.catalog store)))
+  | _ -> usage ()
+
+let cmd_maintain store args =
+  let all = List.mem "--all" args in
+  let args = List.filter (fun arg -> arg <> "--all") args in
+  match parse_options [ "--task" ] args with
+  | opts, [] ->
+      let named =
+        all_options opts "--task"
+        |> List.map (fun name ->
+            match Maintenance.task_of_string name with
+            | Some task -> task
+            | None ->
+                prerr_endline ("error: unknown task: " ^ name);
+                exit 2)
+      in
+      let tasks =
+        if all then Some Maintenance.all_tasks
+        else if named <> [] then Some named
+        else None
+      in
+      let config = Backend.config store in
+      (match Maintenance.run ?tasks config store with
+      | None ->
+          print_endline "maintain: skipped (another run in progress)";
+          exit 1
+      | Some [] -> print_endline "maintain: nothing due"
+      | Some results ->
+          List.iter
+            (fun (result : Maintenance.result) ->
+              let detail =
+                match result.outcome with
+                | Maintenance.Failed_run reason | Maintenance.Skipped_run reason
+                  ->
+                    "\t" ^ reason
+                | Maintenance.Ok_run -> ""
+              in
+              Printf.printf "%s\t%s\t%.1fms%s\n"
+                (Maintenance.task_name result.task)
+                (Maintenance.outcome_label result.outcome)
+                (result.duration *. 1000.0) detail)
+            results;
+          if
+            List.exists
+              (fun (result : Maintenance.result) ->
+                match result.outcome with
+                | Maintenance.Failed_run _ -> true
+                | _ -> false)
+              results
+          then exit 1)
   | _ -> usage ()
 
 let cmd_fsck store args =
@@ -347,6 +413,8 @@ let () =
     | "rebuild" :: rest -> run (fun store -> cmd_rebuild store rest)
     | "gc" :: rest -> run (fun store -> cmd_gc store rest)
     | "thumbs" :: rest -> run (fun store -> cmd_thumbs store rest)
+    | "usage" :: rest -> run (fun store -> cmd_usage store rest)
+    | "maintain" :: rest -> run (fun store -> cmd_maintain store rest)
     | _ -> usage ()
   with
   | Config.Error msg | Store.Error msg | Catalog.Error msg ->

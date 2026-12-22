@@ -784,6 +784,144 @@ let () =
           (json_int after_json "total_used_bytes" = used)
           "total usage mismatch")
   in
+  let contains s sub = find_substring s sub 0 <> None in
+  let metric_value body name =
+    String.split_on_char '\n' body
+    |> List.find_map (fun line ->
+           let prefix = name ^ " " in
+           if starts_with ~prefix line then
+             float_of_string_opt
+               (String.sub line (String.length prefix)
+                  (String.length line - String.length prefix))
+           else None)
+  in
+  let test_metrics_and_logs () =
+    let lines = ref [] in
+    Log.set_sink (fun line -> lines := line :: !lines);
+    Fun.protect ~finally:Log.reset_sink (fun () ->
+        with_server "metrics" (fun request _port _api ->
+            let anonymous = request "GET" "/metrics" () in
+            check_equal "metrics requires auth"
+              (string_of_int anonymous.status) "401";
+            let admin_login = login request "admin" "admin-pass" in
+            let admin_token =
+              json_string (Yojson.Basic.from_string admin_login.body) "token"
+            in
+            let before =
+              request ~headers:(bearer admin_token) "GET" "/metrics" ()
+            in
+            check_equal "metrics status" (string_of_int before.status) "200";
+            check "metrics content type"
+              (match header before "content-type" with
+              | Some value -> starts_with ~prefix:"text/plain" value
+              | None -> false)
+              "content type";
+            List.iter
+              (fun series ->
+                check ("metrics has " ^ series) (contains before.body series)
+                  before.body)
+              [
+                "# TYPE discstore_objects gauge";
+                "discstore_chunks ";
+                "discstore_locations ";
+                "discstore_stored_bytes ";
+                "discstore_used_bytes_total ";
+                "discstore_volume_healthy{guild=\"guild-test\",volume=\"vol-test\"} 1";
+                "discstore_volume_used_bytes{";
+                "# TYPE discstore_http_requests_total counter";
+                "discstore_http_requests_total{status=\"401\"}";
+              ];
+            let objects_before =
+              Option.value ~default:(-1.0) (metric_value before.body "discstore_objects")
+            in
+            let uploaded =
+              request
+                ~headers:
+                  (bearer admin_token
+                  @ [ ("Content-Type", "application/octet-stream") ])
+                ~body:(patterned_bytes 10_000 "metrics-")
+                "POST" "/objects?name=metrics.bin&token=secret-query" ()
+            in
+            check_equal "metrics upload" (string_of_int uploaded.status) "201";
+            let after =
+              request ~headers:(bearer admin_token) "GET" "/metrics" ()
+            in
+            let objects_after =
+              Option.value ~default:(-1.0) (metric_value after.body "discstore_objects")
+            in
+            check "metrics objects increment"
+              (objects_after = objects_before +. 1.0)
+              (Printf.sprintf "before=%f after=%f" objects_before objects_after);
+            check "metrics counts 201"
+              (contains after.body "discstore_http_requests_total{status=\"201\"}")
+              after.body;
+            let request_logs =
+              List.rev !lines
+              |> List.filter_map (fun line ->
+                     match Yojson.Basic.from_string line with
+                     | json when json_string json "event" = "http_request" ->
+                         Some (line, json)
+                     | _ -> None
+                     | exception _ ->
+                         fail "log line is json" line;
+                         None)
+            in
+            check "request logs emitted" (List.length request_logs >= 4)
+              (string_of_int (List.length request_logs));
+            List.iter
+              (fun (line, json) ->
+                check "log has ts" (json_string json "ts" <> "") line;
+                check "log has level" (json_string json "level" = "info") line;
+                check "log has method" (json_string json "method" <> "") line;
+                check "log has status" (json_int json "status" > 0) line;
+                check "log has duration"
+                  (match json_member json "duration_ms" with
+                  | `Float _ | `Int _ -> true
+                  | _ -> false)
+                  line;
+                check "log has no query" (not (contains line "?")) line;
+                check "log has no secrets"
+                  (not
+                     (contains line "secret-query"
+                     || contains line admin_token
+                     || contains line "admin-pass"))
+                  line)
+              request_logs;
+            check "upload logged"
+              (List.exists
+                 (fun (_, json) ->
+                   json_string json "path" = "/objects"
+                   && json_string json "method" = "POST"
+                   && json_int json "status" = 201)
+                 request_logs)
+              "missing upload log"))
+  in
+  let test_admin_page () =
+    with_server "admin-page" (fun request _port api ->
+        let admin_login = login request "admin" "admin-pass" in
+        let admin_token =
+          json_string (Yojson.Basic.from_string admin_login.body) "token"
+        in
+        Catalog.set_volume_health (Api.catalog api) ~id:"vol-test"
+          ~health:"unhealthy";
+        let page = request ~headers:(bearer admin_token) "GET" "/admin" () in
+        check_equal "admin page status" (string_of_int page.status) "200";
+        check "admin page shows volume" (contains page.body "vol-test") page.body;
+        check "admin page shows unhealthy"
+          (contains page.body "<strong>unhealthy</strong>")
+          page.body;
+        check "admin page shows total" (contains page.body "Total: ") page.body;
+        let metrics =
+          request ~headers:(bearer admin_token) "GET" "/metrics" ()
+        in
+        check "metrics reflect unhealthy"
+          (contains metrics.body
+             "discstore_volume_healthy{guild=\"guild-test\",volume=\"vol-test\"} 0")
+          metrics.body;
+        let anonymous = request "GET" "/admin" () in
+        check "admin page needs login" (anonymous.status = 303 || anonymous.status = 302)
+          (string_of_int anonymous.status))
+  in
   run "password" test_password;
   run "error handling" test_error_handling;
   run "auth" test_auth;
@@ -791,6 +929,8 @@ let () =
   run "objects" test_objects;
   run "upload sessions" test_upload_sessions;
   run "usage" test_usage;
+  run "metrics and logs" test_metrics_and_logs;
+  run "admin page" test_admin_page;
   if !failures = [] then Printf.printf "all %d web tests passed\n" !tests_run
   else begin
     List.rev !failures |> List.iter (fun f -> Printf.eprintf "FAIL: %s\n" f);
