@@ -170,6 +170,9 @@ let test_local_selection_default () =
       ignore (Backend.volume_add store ~id:"vol-local" ());
       let obj = Backend.put store ~name:"local.txt" "local payload" in
       check_equal "local roundtrip" (Backend.get store obj.id) "local payload";
+      check "local clear quarantine"
+        (Backend.clear_quarantine store = 0)
+        "local backend should report no quarantine entries";
       check "local blob dir used"
         (Sys.file_exists config.blob_dir)
         "missing local blob dir")
@@ -220,7 +223,24 @@ let test_discord_selection_with_fake () =
                "authorization"
              = Some "Bot integration-test-token")
            requests)
-        "missing bot auth")
+        "missing bot auth";
+      Catalog.execute (Backend.catalog store)
+        "INSERT INTO discord_quarantine (blob_name, reason, created_at) VALUES \
+         (?, ?, ?)"
+        [
+          Catalog.d_text "blocked.txt";
+          Catalog.d_text "test";
+          Catalog.d_float 0.0;
+        ];
+      check "discord clear quarantine count"
+        (Backend.clear_quarantine store ~name:"blocked.txt" = 1)
+        "expected one cleared entry";
+      check "discord quarantine row cleared"
+        (Catalog.query (Backend.catalog store)
+           "SELECT 1 FROM discord_quarantine WHERE blob_name = ?"
+           [ Catalog.d_text "blocked.txt" ]
+        = [])
+        "quarantine row should be deleted")
 
 let test_discord_missing_token () =
   Unix.putenv Config.master_key_env master_key;

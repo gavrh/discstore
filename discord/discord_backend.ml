@@ -331,6 +331,7 @@ let with_runtime t f =
 let healthy t = t.healthy
 let max_file_bytes t = t.max_file_bytes
 let batch_size t = t.batch_size
+let clear_quarantine ?name t = Url_cache.clear_quarantine t.cache ?name ()
 let jitter_amount t = if t.jitter <= 0. then 0. else Random.float t.jitter
 
 let backoff_delay t attempt =
@@ -533,7 +534,7 @@ let rec upload_items ?channel_id:fixed_channel_id t runtime items =
               (Rate_scheduler.select_channel runtime.scheduler
                  ~meth:Discord.Rest.Post ~path_for)
       in
-      let nonce = Discstore.Crypto.random_hex 16 in
+      let nonce = Discstore.Crypto.random_hex 12 in
       let split_and_upload () =
         let groups = split_items items in
         let rec loop acc = function
@@ -606,12 +607,20 @@ let rec upload_items ?channel_id:fixed_channel_id t runtime items =
             else if List.length items > 1 then split_and_upload ()
             else Error error
         | Error ((NotFound _ | Http_4xx _) as error) ->
-            let names = List.map fst items in
-            let reason = error_to_string error in
-            List.iter
-              (fun name -> Url_cache.quarantine t.cache ~name ~reason)
-              names;
-            Error (Poisoned { names; reason })
+            let blob_implicated =
+              match error with
+              | Http_4xx { code = Some 50046 | Some 50110 | Some 50123; _ } ->
+                  true
+              | _ -> false
+            in
+            if blob_implicated then (
+              let names = List.map fst items in
+              let reason = error_to_string error in
+              List.iter
+                (fun name -> Url_cache.quarantine t.cache ~name ~reason)
+                names;
+              Error (Poisoned { names; reason }))
+            else Error error
         | Error error -> Error error
       in
       match select_upload_channel () with
