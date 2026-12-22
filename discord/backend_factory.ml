@@ -1,6 +1,13 @@
 open Discstore
 module Discord_store = Store.Make (Discord_backend.Blob_store)
 
+module Discord_store_backend = struct
+  include Discord_store
+
+  let clear_quarantine ?name t =
+    Discord_backend.clear_quarantine ?name (Discord_store.backend t)
+end
+
 let token_from_env () =
   match Sys.getenv_opt "DISCORD_TOKEN" with
   | Some token when String.trim token <> "" -> String.trim token
@@ -103,7 +110,7 @@ let create_discord ?sw ?net ?clock (config : Config.t) =
     let store = Discord_store.create_with ~remote ?replica config discord in
     Backend.pack
       ~on_close:(fun () -> Catalog.close adapter_catalog)
-      (module Discord_store : Backend.S with type t = Discord_store.t)
+      (module Discord_store_backend : Backend.S with type t = Discord_store.t)
       store
   with exn ->
     Catalog.close adapter_catalog;

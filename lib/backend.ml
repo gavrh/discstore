@@ -15,6 +15,7 @@ module type S = sig
     Catalog.volume
 
   val volumes : t -> Catalog.volume list
+  val clear_quarantine : ?name:string -> t -> int
   val put : t -> name:string -> string -> Catalog.object_info
   val put_preview : t -> object_id:string -> string -> Catalog.chunk
   val get_preview : t -> string -> string option
@@ -44,12 +45,18 @@ let pack : type a.
  fun ?(on_close = fun () -> ()) (module M) value ->
   Pack { module_ = (module M); value; on_close }
 
+module Local_store = struct
+  include Store.Local
+
+  let clear_quarantine ?name:_ _ = 0
+end
+
 let create_local config =
   let store = Store.Local.create config in
-  pack (module Store.Local : S with type t = Store.Local.t) store
+  pack (module Local_store : S with type t = Store.Local.t) store
 
 let of_local_store store =
-  pack (module Store.Local : S with type t = Store.Local.t) store
+  pack (module Local_store : S with type t = Store.Local.t) store
 
 let close (Pack { module_ = (module M); value; on_close }) =
   Fun.protect ~finally:on_close (fun () -> M.close value)
@@ -62,6 +69,9 @@ let volume_add (Pack { module_ = (module M); value; _ }) ?guild_id ?channel_id
   M.volume_add value ?guild_id ?channel_id ?max_file_bytes ?id ()
 
 let volumes (Pack { module_ = (module M); value; _ }) = M.volumes value
+
+let clear_quarantine ?name (Pack { module_ = (module M); value; _ }) =
+  M.clear_quarantine ?name value
 
 let put (Pack { module_ = (module M); value; _ }) ~name data =
   M.put value ~name data

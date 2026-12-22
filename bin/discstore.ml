@@ -196,12 +196,7 @@ let cmd_quarantine store args =
   match parse_options [ "--name" ] args with
   | opts, [ "clear" ] ->
       let name = List.assoc_opt "--name" opts in
-      let cache =
-        Discstore_discord.Url_cache.create (Some (Backend.catalog store))
-      in
-      let cleared =
-        Discstore_discord.Url_cache.clear_quarantine cache ?name ()
-      in
+      let cleared = Backend.clear_quarantine store ?name in
       Printf.printf "quarantine: cleared %d\n" cleared
   | _ -> usage ()
 
