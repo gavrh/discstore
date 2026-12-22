@@ -26,6 +26,12 @@ type t = {
   bootstrap_admin : string option;
   thumbnails_enabled : bool;
   thumbnail_max_source_bytes : int;
+  maintenance_scrub_interval : float;
+  maintenance_scrub_checksum : bool;
+  maintenance_repair : bool;
+  maintenance_gc_interval : float;
+  maintenance_thumbs_interval : float;
+  maintenance_thumbs_limit : int;
 }
 
 let master_key_env = "DISCSTORE_MASTER_KEY"
@@ -42,6 +48,7 @@ let default_listen_address = "127.0.0.1"
 let default_listen_port = 8080
 let default_session_ttl_seconds = 7.0 *. 86400.0
 let default_thumbnail_max_source_bytes = 64 * 1024 * 1024
+let default_maintenance_thumbs_limit = 100
 let admin_password_env = "DISCSTORE_ADMIN_PASSWORD"
 
 let default ?(data_dir = "") ?(master_key = "") () =
@@ -71,6 +78,12 @@ let default ?(data_dir = "") ?(master_key = "") () =
     bootstrap_admin = None;
     thumbnails_enabled = true;
     thumbnail_max_source_bytes = default_thumbnail_max_source_bytes;
+    maintenance_scrub_interval = 0.0;
+    maintenance_scrub_checksum = false;
+    maintenance_repair = false;
+    maintenance_gc_interval = 0.0;
+    maintenance_thumbs_interval = 0.0;
+    maintenance_thumbs_limit = default_maintenance_thumbs_limit;
   }
 
 let int_member name json default =
@@ -117,6 +130,13 @@ let string_list_member name json =
       raise
         (Error
            (Printf.sprintf "config field %s must be a list of strings" name))
+
+let interval_member name json =
+  let value = float_member name json 0.0 in
+  if value < 0.0 then
+    raise
+      (Error (Printf.sprintf "config field %s must be non-negative" name));
+  value
 
 let load path =
   let json =
@@ -225,5 +245,22 @@ let load path =
          raise
            (Error
               "config field thumbnail_max_source_bytes must be non-negative");
+       value);
+    maintenance_scrub_interval =
+      interval_member "maintenance_scrub_interval" json;
+    maintenance_scrub_checksum =
+      bool_member "maintenance_scrub_checksum" json false;
+    maintenance_repair = bool_member "maintenance_repair" json false;
+    maintenance_gc_interval = interval_member "maintenance_gc_interval" json;
+    maintenance_thumbs_interval =
+      interval_member "maintenance_thumbs_interval" json;
+    maintenance_thumbs_limit =
+      (let value =
+         int_member "maintenance_thumbs_limit" json
+           default_maintenance_thumbs_limit
+       in
+       if value < 0 then
+         raise
+           (Error "config field maintenance_thumbs_limit must be non-negative");
        value);
   }

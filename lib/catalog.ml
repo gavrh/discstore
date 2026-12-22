@@ -1388,3 +1388,25 @@ let count_objects c ?owner () =
         ("SELECT COUNT(*) FROM objects WHERE owner = ?", [ d_text owner ])
   in
   match query c sql params with [ row ] -> req_int row 0 | _ -> 0
+
+type stats = {
+  stat_objects : int;
+  stat_chunks : int;
+  stat_locations : int;
+  stat_object_bytes : int;
+  stat_stored_bytes : int;
+}
+
+let stats c =
+  let scalar sql =
+    match query c sql [] with
+    | [ row ] -> ( try req_int row 0 with _ -> 0)
+    | _ -> 0
+  in
+  {
+    stat_objects = scalar "SELECT COUNT(*) FROM objects";
+    stat_chunks = scalar "SELECT COUNT(*) FROM chunks";
+    stat_locations = scalar "SELECT COUNT(*) FROM locations";
+    stat_object_bytes = scalar "SELECT COALESCE(SUM(size), 0) FROM objects";
+    stat_stored_bytes = scalar "SELECT COALESCE(SUM(stored_size), 0) FROM chunks";
+  }

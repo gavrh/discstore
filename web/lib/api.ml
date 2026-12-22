@@ -27,12 +27,17 @@ let create ?sw ?net ?clock (config : Config.t) =
     if config.Config.backend = "local" then
       let local = Store.Local.create config in
       (Backend.of_local_store local, Some local)
-    else
-      (Discstore_discord.Backend_factory.create ?sw ?net ?clock config, None)
+    else (Discstore_discord.Backend_factory.create ?sw ?net ?clock config, None)
   in
   try
     Accounts.bootstrap_admin (Backend.catalog backend) config;
-    { config; backend; local_store; upload_dir; upload_lock = Eio.Mutex.create () }
+    {
+      config;
+      backend;
+      local_store;
+      upload_dir;
+      upload_lock = Eio.Mutex.create ();
+    }
   with exn ->
     Backend.close backend;
     raise exn
@@ -70,8 +75,11 @@ let ends_with ~suffix s =
 
 let strip_quotes s =
   let len = String.length s in
-  if len >= 2 && ((s.[0] = '"' && s.[len - 1] = '"') || (s.[0] = '\'' && s.[len - 1] = '\'')) then
-    String.sub s 1 (len - 2)
+  if
+    len >= 2
+    && ((s.[0] = '"' && s.[len - 1] = '"')
+       || (s.[0] = '\'' && s.[len - 1] = '\''))
+  then String.sub s 1 (len - 2)
   else s
 
 let hex_value c =
@@ -130,12 +138,12 @@ let parse_resource request =
       String.split_on_char '&' query
       |> List.filter (fun s -> s <> "")
       |> List.map (fun pair ->
-             match String.index_opt pair '=' with
-             | Some i ->
-                 ( url_decode ~plus:true (String.sub pair 0 i),
-                   url_decode ~plus:true
-                     (String.sub pair (i + 1) (String.length pair - i - 1)) )
-             | None -> (url_decode ~plus:true pair, ""))
+          match String.index_opt pair '=' with
+          | Some i ->
+              ( url_decode ~plus:true (String.sub pair 0 i),
+                url_decode ~plus:true
+                  (String.sub pair (i + 1) (String.length pair - i - 1)) )
+          | None -> (url_decode ~plus:true pair, ""))
   in
   (path, segments, params)
 
@@ -193,7 +201,8 @@ let api_key_json (key : Catalog.api_key) =
       ("user_id", `String key.user_id);
       ("revoked", `Bool key.revoked);
       ("created_at", `Float key.created_at);
-      ("revoked_at", match key.revoked_at with None -> `Null | Some t -> `Float t);
+      ( "revoked_at",
+        match key.revoked_at with None -> `Null | Some t -> `Float t );
     ]
 
 let upload_session_json (session : Catalog.upload_session) =
@@ -229,29 +238,26 @@ let max_object_bytes t =
     (fun acc (volume : Catalog.volume) -> max acc volume.max_file_bytes)
     t.config.default_max_file_bytes volumes
 
-let upload_body_max_bytes t =
-  max_object_bytes t + multipart_overhead_bytes
+let upload_body_max_bytes t = max_object_bytes t + multipart_overhead_bytes
 
 let read_body ?(max_bytes = json_body_max_bytes) request body =
   try
     match Http.Request.content_length request with
     | Some expected when expected > max_bytes -> Error body_too_large
-    | _ ->
-        let reader =
-          Eio.Buf_read.of_flow ~max_size:(max_bytes + 1) body
-        in
+    | _ -> (
+        let reader = Eio.Buf_read.of_flow ~max_size:(max_bytes + 1) body in
         let data = Eio.Buf_read.take_all reader in
         if String.length data > max_bytes then Error body_too_large
         else
           match Http.Request.content_length request with
           | Some expected when expected <> String.length data ->
               Error "incomplete request body"
-          | _ -> Ok data
+          | _ -> Ok data)
   with
   | Eio.Buf_read.Buffer_limit_exceeded -> Error body_too_large
   | exn ->
-      Printf.eprintf "request body read failed: %s\n%!"
-        (Printexc.to_string exn);
+      Log.error "request_body_read_failed"
+        [ ("error", `String (Printexc.to_string exn)) ];
       Error "failed to read request body"
 
 let parse_json data =
@@ -276,22 +282,20 @@ let split_substring ~sep s =
   let sep_len = String.length sep in
   let rec loop start acc =
     match find_substring s sep start with
-    | None ->
-        List.rev (String.sub s start (String.length s - start) :: acc)
-    | Some i ->
-        loop (i + sep_len) (String.sub s start (i - start) :: acc)
+    | None -> List.rev (String.sub s start (String.length s - start) :: acc)
+    | Some i -> loop (i + sep_len) (String.sub s start (i - start) :: acc)
   in
   if sep = "" then [ s ] else loop 0 []
 
 let find_boundary content_type =
   String.split_on_char ';' content_type
   |> List.find_map (fun part ->
-         let part = String.trim part in
-         let lower = String.lowercase_ascii part in
-         if starts_with ~prefix:"boundary=" lower then
-           let value = String.sub part 9 (String.length part - 9) in
-           Some (strip_quotes (String.trim value))
-         else None)
+      let part = String.trim part in
+      let lower = String.lowercase_ascii part in
+      if starts_with ~prefix:"boundary=" lower then
+        let value = String.sub part 9 (String.length part - 9) in
+        Some (strip_quotes (String.trim value))
+      else None)
 
 let parse_disposition value =
   let parts = String.split_on_char ';' value in
@@ -300,8 +304,13 @@ let parse_disposition value =
       (fun part ->
         let part = String.trim part in
         match String.index_opt part '=' with
-        | Some i when String.lowercase_ascii (String.trim (String.sub part 0 i)) = name ->
-            Some (strip_quotes (String.trim (String.sub part (i + 1) (String.length part - i - 1))))
+        | Some i
+          when String.lowercase_ascii (String.trim (String.sub part 0 i)) = name
+          ->
+            Some
+              (strip_quotes
+                 (String.trim
+                    (String.sub part (i + 1) (String.length part - i - 1))))
         | _ -> None)
       (match parts with [] -> [] | _ :: rest -> rest)
   in
@@ -310,7 +319,7 @@ let parse_disposition value =
 let parse_multipart content_type body =
   match find_boundary content_type with
   | None -> Error "multipart boundary missing"
-  | Some boundary ->
+  | Some boundary -> (
       let delimiter = "--" ^ boundary in
       let parts = split_substring ~sep:delimiter body in
       let parsed =
@@ -338,20 +347,20 @@ let parse_multipart content_type body =
                   let disposition =
                     String.split_on_char '\n' headers
                     |> List.find_map (fun line ->
-                           let line =
-                             let line =
-                               if ends_with ~suffix:"\r" line then
-                                 String.sub line 0 (String.length line - 1)
-                               else line
-                             in
-                             String.trim line
-                           in
-                           let lower = String.lowercase_ascii line in
-                           if starts_with ~prefix:"content-disposition:" lower then
-                             Some
-                               (String.trim
-                                  (String.sub line 20 (String.length line - 20)))
-                           else None)
+                        let line =
+                          let line =
+                            if ends_with ~suffix:"\r" line then
+                              String.sub line 0 (String.length line - 1)
+                            else line
+                          in
+                          String.trim line
+                        in
+                        let lower = String.lowercase_ascii line in
+                        if starts_with ~prefix:"content-disposition:" lower then
+                          Some
+                            (String.trim
+                               (String.sub line 20 (String.length line - 20)))
+                        else None)
                   in
                   Option.map
                     (fun disposition ->
@@ -367,7 +376,7 @@ let parse_multipart content_type body =
             parsed
         with
         | Some part -> Some part
-        | None -> (match parsed with p :: _ -> Some p | [] -> None)
+        | None -> ( match parsed with p :: _ -> Some p | [] -> None)
       in
       match file_part with
       | None -> Error "multipart file part missing"
@@ -389,7 +398,7 @@ let parse_multipart content_type body =
                     | Some name when name <> "" && name <> "file" -> Some name
                     | _ -> None))
           in
-          Ok (name, content)
+          Ok (name, content))
 
 let require_auth t headers =
   match Accounts.authenticate (catalog t) headers with
@@ -429,11 +438,12 @@ let read_file path =
 let upload_error message =
   if message = body_too_large then
     error_reply ~status:`Request_entity_too_large
-      ~headers:[ ("Connection", "close") ] message
+      ~headers:[ ("Connection", "close") ]
+      message
   else error_reply ~status:`Bad_request message
 
 let internal_error message =
-  Printf.eprintf "internal error: %s\n%!" message;
+  Log.error "internal_error" [ ("error", `String message) ];
   error_reply ~status:`Internal_server_error "internal server error"
 
 let store_error_reply exn =
@@ -446,8 +456,7 @@ let store_error_reply exn =
     String.length message >= 17
     && String.sub (String.lowercase_ascii message) 0 17 = "object exceeds ma"
   then
-    error_reply ~status:`Request_entity_too_large
-      "object exceeds maximum size"
+    error_reply ~status:`Request_entity_too_large "object exceeds maximum size"
   else internal_error message
 
 let upload_object t principal request body =
@@ -458,14 +467,17 @@ let upload_object t principal request body =
   let query_params = request |> parse_resource |> fun (_, _, p) -> p in
   let max_body = upload_body_max_bytes t in
   let parsed =
-    if starts_with ~prefix:"multipart/form-data" (String.lowercase_ascii (String.trim content_type)) then
+    if
+      starts_with ~prefix:"multipart/form-data"
+        (String.lowercase_ascii (String.trim content_type))
+    then
       match read_body ~max_bytes:max_body request body with
       | Error message -> Error message
       | Ok data -> parse_multipart content_type data
     else
       match read_body ~max_bytes:max_body request body with
       | Error message -> Error message
-      | Ok data ->
+      | Ok data -> (
           let name =
             match param query_params "name" with
             | Some name when name <> "" -> Some name
@@ -480,7 +492,7 @@ let upload_object t principal request body =
                         | _ -> None)
                     | None -> None))
           in
-          (match name with
+          match name with
           | Some name -> Ok (Some name, data)
           | None -> Error "object name is required")
   in
@@ -490,7 +502,9 @@ let upload_object t principal request body =
   | Ok (Some name, data) -> (
       try
         let obj = Backend.put t.backend ~name data in
-        ignore (Catalog.set_object_owner (catalog t) ~id:obj.id ~owner:principal.Accounts.user.id);
+        ignore
+          (Catalog.set_object_owner (catalog t) ~id:obj.id
+             ~owner:principal.Accounts.user.id);
         let obj = { obj with owner = principal.Accounts.user.id } in
         json_reply ~status:`Created (object_json obj)
       with exn -> store_error_reply exn)
@@ -534,7 +548,9 @@ let get_object_metadata t principal id =
   | Some obj -> (
       try
         let _obj, chunks = Backend.stat t.backend id in
-        let fields = object_fields obj @ [ ("chunks", `List (List.map chunk_json chunks)) ] in
+        let fields =
+          object_fields obj @ [ ("chunks", `List (List.map chunk_json chunks)) ]
+        in
         json_reply (`Assoc fields)
       with exn -> store_error_reply exn)
 
@@ -559,7 +575,7 @@ let thumbnail_object t principal request id =
                 ("Content-Length", string_of_int (String.length data));
                 ("X-Content-Type-Options", "nosniff");
               ];
-            body = if is_head then "" else data;
+            body = (if is_head then "" else data);
             stream = None;
           })
 
@@ -585,7 +601,8 @@ let load_upload_session t principal id =
       remove_upload_file t id;
       Error (error_reply ~status:`Not_found "upload session not found")
   | Some session
-    when principal.Accounts.user.role <> "admin" && session.owner <> principal.Accounts.user.id ->
+    when principal.Accounts.user.role <> "admin"
+         && session.owner <> principal.Accounts.user.id ->
       Error (error_reply ~status:`Forbidden "forbidden")
   | Some session -> Ok session
 
@@ -640,9 +657,9 @@ let upload_offset request params =
               | Some i -> String.sub range 0 i |> String.trim
               | None -> range
             in
-            (match int_of_string_opt start with
+            match int_of_string_opt start with
             | Some n when n >= 0 -> Ok n
-            | _ -> Error "invalid offset")
+            | _ -> Error "invalid offset"
           else Error "invalid offset"
       | None -> (
           match Http.Header.get headers "x-upload-offset" with
@@ -660,26 +677,24 @@ let put_upload_session t principal request body id =
       match upload_offset request params with
       | Error message -> upload_error message
       | Ok offset -> (
-          match
-            read_body ~max_bytes:(upload_body_max_bytes t) request body
-          with
+          match read_body ~max_bytes:(upload_body_max_bytes t) request body with
           | Error message -> upload_error message
           | Ok data ->
               Eio.Mutex.use_ro t.upload_lock (fun () ->
                   match load_upload_session t principal id with
                   | Error reply -> reply
-                  | Ok session ->
+                  | Ok session -> (
                       let ack = session.acknowledged_offset in
                       if offset <> ack then
                         json_reply ~status:`Conflict
                           (`Assoc
-                            [
-                              ( "error",
-                                `String
-                                  "offset does not match acknowledged offset"
-                              );
-                              ("acknowledged_offset", `Int ack);
-                            ])
+                             [
+                               ( "error",
+                                 `String
+                                   "offset does not match acknowledged offset"
+                               );
+                               ("acknowledged_offset", `Int ack);
+                             ])
                       else
                         let new_offset = offset + String.length data in
                         if new_offset > max_object_bytes t then
@@ -692,14 +707,13 @@ let put_upload_session t principal request body id =
                               ~id:session.id ~acknowledged_offset:new_offset;
                             json_reply
                               (`Assoc
-                                [
-                                  ("id", `String session.id);
-                                  ("name", `String session.name);
-                                  ( "acknowledged_offset",
-                                    `Int new_offset );
-                                  ("expires_at", `Float session.expires_at);
-                                ])
-                          with exn -> store_error_reply exn)))
+                                 [
+                                   ("id", `String session.id);
+                                   ("name", `String session.name);
+                                   ("acknowledged_offset", `Int new_offset);
+                                   ("expires_at", `Float session.expires_at);
+                                 ])
+                          with exn -> store_error_reply exn))))
 
 let complete_upload_session t principal id =
   Eio.Mutex.use_ro t.upload_lock (fun () ->
@@ -708,9 +722,7 @@ let complete_upload_session t principal id =
       | Ok session -> (
           try
             let path = upload_path t session.id in
-            let data =
-              if Sys.file_exists path then read_file path else ""
-            in
+            let data = if Sys.file_exists path then read_file path else "" in
             let obj = Backend.put t.backend ~name:session.name data in
             ignore
               (Catalog.set_object_owner (catalog t) ~id:obj.id
@@ -738,20 +750,24 @@ let login t request body =
         (json_member_string json "username", json_member_string json "password")
       with
       | Some username, Some password -> (
-          match Accounts.login (catalog t) ~config:t.config ~username ~password with
-          | None -> error_reply ~status:`Unauthorized "invalid username or password"
+          match
+            Accounts.login (catalog t) ~config:t.config ~username ~password
+          with
+          | None ->
+              error_reply ~status:`Unauthorized "invalid username or password"
           | Some (token, session, user) ->
               let max_age = max 0 (int_of_float t.config.session_ttl_seconds) in
               let cookie =
                 Accounts.create_session_cookie ~config:t.config ~max_age token
               in
-              json_reply ~status:`OK ~headers:[ ("Set-Cookie", cookie) ]
+              json_reply ~status:`OK
+                ~headers:[ ("Set-Cookie", cookie) ]
                 (`Assoc
-                  [
-                    ("token", `String token);
-                    ("user", user_json user);
-                    ("expires_at", `Float session.expires_at);
-                  ]))
+                   [
+                     ("token", `String token);
+                     ("user", user_json user);
+                     ("expires_at", `Float session.expires_at);
+                   ]))
       | _ -> upload_error "username and password are required")
 
 let logout t request =
@@ -772,7 +788,7 @@ let admin_create_user t request body =
       let role_opt = json_member_opt_string json "role" in
       match (username_opt, password_opt, role_opt) with
       | Some username, Some password, Some role_opt
-        when String.trim username <> "" && password <> "" ->
+        when String.trim username <> "" && password <> "" -> (
           let username = String.trim username in
           let role = Option.value ~default:"user" role_opt in
           if role <> "admin" && role <> "user" then
@@ -780,12 +796,12 @@ let admin_create_user t request body =
           else if Catalog.get_user_by_username (catalog t) username <> None then
             error_reply ~status:`Conflict "username already exists"
           else
-            (try
-               let user =
-                 Accounts.create_user (catalog t) ~username ~password ~role
-               in
-               json_reply ~status:`Created (user_json user)
-             with exn -> store_error_reply exn)
+            try
+              let user =
+                Accounts.create_user (catalog t) ~username ~password ~role
+              in
+              json_reply ~status:`Created (user_json user)
+            with exn -> store_error_reply exn)
       | _ -> upload_error "username, password and role are required")
 
 let admin_delete_user t _principal id =
@@ -808,23 +824,23 @@ let admin_create_key t request body =
       | Some user_id -> (
           match Catalog.get_user (catalog t) user_id with
           | None -> error_reply ~status:`Not_found "user not found"
-          | Some _ ->
+          | Some _ -> (
               let label =
                 match json_member_string json "label" with
                 | Some label -> label
                 | None -> ""
               in
-              (try
-                 let raw, key =
-                   Accounts.create_api_key (catalog t) ~user_id ~label
-                 in
-                 let fields =
-                   match api_key_json key with
-                   | `Assoc fields -> ("key", `String raw) :: fields
-                   | _ -> assert false
-                 in
-                 json_reply ~status:`Created (`Assoc fields)
-               with exn -> store_error_reply exn)))
+              try
+                let raw, key =
+                  Accounts.create_api_key (catalog t) ~user_id ~label
+                in
+                let fields =
+                  match api_key_json key with
+                  | `Assoc fields -> ("key", `String raw) :: fields
+                  | _ -> assert false
+                in
+                json_reply ~status:`Created (`Assoc fields)
+              with exn -> store_error_reply exn)))
 
 let admin_revoke_key t _principal id =
   match Catalog.get_api_key (catalog t) id with
@@ -848,13 +864,16 @@ let admin_usage t _principal =
       Hashtbl.replace guild_totals volume.guild_id (current + volume.used_bytes))
     volumes;
   let guilds =
-    Hashtbl.to_seq guild_totals |> List.of_seq
+    Hashtbl.to_seq guild_totals
+    |> List.of_seq
     |> List.sort (fun (a, _) (b, _) -> String.compare a b)
     |> List.map (fun (guild_id, used) ->
-           `Assoc [ ("guild_id", `String guild_id); ("used_bytes", `Int used) ])
+        `Assoc [ ("guild_id", `String guild_id); ("used_bytes", `Int used) ])
   in
   let total =
-    List.fold_left (fun acc (v : Catalog.volume) -> acc + v.used_bytes) 0 volumes
+    List.fold_left
+      (fun acc (v : Catalog.volume) -> acc + v.used_bytes)
+      0 volumes
   in
   let volume_json (v : Catalog.volume) =
     `Assoc
@@ -875,12 +894,63 @@ let admin_usage t _principal =
          ("total_used_bytes", `Int total);
        ])
 
+let metrics_samples t =
+  let stats = Catalog.stats (catalog t) in
+  let usage = Usage.compute (catalog t) in
+  let gauge ?labels name help value =
+    Metrics.sample ?labels ~help Metrics.Gauge name (float_of_int value)
+  in
+  [
+    gauge "discstore_objects" "Objects in the catalog" stats.stat_objects;
+    gauge "discstore_chunks" "Chunks in the catalog" stats.stat_chunks;
+    gauge "discstore_locations" "Chunk locations in the catalog"
+      stats.stat_locations;
+    gauge "discstore_object_bytes" "Logical bytes of all objects"
+      stats.stat_object_bytes;
+    gauge "discstore_stored_bytes" "Stored (compressed, encrypted) chunk bytes"
+      stats.stat_stored_bytes;
+    gauge "discstore_used_bytes_total"
+      "Bytes stored across all volumes, replicas included"
+      usage.total_used_bytes;
+    gauge "discstore_volumes_unhealthy" "Volumes not marked healthy"
+      usage.unhealthy;
+  ]
+  @ List.concat_map
+      (fun (volume : Catalog.volume) ->
+        let labels = [ ("volume", volume.id); ("guild", volume.guild_id) ] in
+        [
+          gauge ~labels "discstore_volume_used_bytes" "Bytes stored per volume"
+            volume.used_bytes;
+          gauge ~labels "discstore_volume_healthy"
+            "1 when the volume is healthy, 0 otherwise"
+            (if volume.health = "healthy" then 1 else 0);
+        ])
+      usage.volumes
+  @ List.map
+      (fun (guild, used) ->
+        gauge
+          ~labels:[ ("guild", guild) ]
+          "discstore_guild_used_bytes" "Bytes stored per guild" used)
+      usage.guilds
+
+let metrics t _principal =
+  {
+    status = `OK;
+    headers = [ ("Content-Type", "text/plain; version=0.0.4; charset=utf-8") ];
+    body = Metrics.render (metrics_samples t);
+    stream = None;
+  }
+
 let dispatch t request body =
   let _path, segments, params = parse_resource request in
   let meth = Http.Request.meth request in
   let headers = Http.Request.headers request in
   match (meth, segments) with
   | `GET, [ "status" ] -> json_reply (`Assoc [ ("status", `String "ok") ])
+  | `GET, [ "metrics" ] -> (
+      match require_admin t headers with
+      | Error reply -> reply
+      | Ok principal -> metrics t principal)
   | `POST, [ "login" ] ->
       let content_type =
         Option.value ~default:"" (Http.Header.get headers "content-type")
@@ -911,7 +981,8 @@ let dispatch t request body =
       match require_auth t headers with
       | Error reply -> reply
       | Ok principal -> (
-          try list_objects t principal params with Failure message -> upload_error message))
+          try list_objects t principal params
+          with Failure message -> upload_error message))
   | `GET, [ "objects"; id ] -> (
       match require_auth t headers with
       | Error reply -> reply
@@ -980,7 +1051,8 @@ let dispatch t request body =
       match require_admin t headers with
       | Error reply -> reply
       | Ok principal -> admin_usage t principal)
-  | `GET, ([] | [ _ ]) -> Ui.handle ~config:t.config ~backend:t.backend request body
+  | `GET, ([] | [ _ ]) ->
+      Ui.handle ~config:t.config ~backend:t.backend request body
   | (`GET | `HEAD), [ _; "content" ] ->
       Ui.handle ~config:t.config ~backend:t.backend request body
   | `POST, ([ "upload" ] | [ _; "delete" ]) ->
@@ -988,11 +1060,22 @@ let dispatch t request body =
   | _ -> error_reply ~status:`Not_found "not found"
 
 let handle t request body =
-  try dispatch t request body
-  with
-  | Store.Error msg | Catalog.Error msg | Config.Error msg ->
-      internal_error msg
+  try dispatch t request body with
+  | Store.Error msg | Catalog.Error msg | Config.Error msg -> internal_error msg
   | exn -> internal_error (Printexc.to_string exn)
+
+(* Only method, path (no query string), status and duration are logged. *)
+let log_request ~meth ~path ~status ~elapsed_ms =
+  Metrics.incr
+    ~labels:[ ("status", string_of_int status) ]
+    ~help:"HTTP requests by status" "discstore_http_requests_total";
+  Log.info "http_request"
+    [
+      ("method", `String (Http.Method.to_string meth));
+      ("path", `String path);
+      ("status", `Int status);
+      ("duration_ms", `Float (Float.round (elapsed_ms *. 10.0) /. 10.0));
+    ]
 
 let make_server t =
   let callback _conn request body =
@@ -1000,18 +1083,18 @@ let make_server t =
     let reply = handle t request body in
     let path = path_of_resource (Http.Request.resource request) in
     let elapsed_ms = (Unix.gettimeofday () -. started) *. 1000.0 in
-    Printf.eprintf "%s %s -> %d (%.1fms)\n%!"
-      (Http.Method.to_string (Http.Request.meth request))
-      path (Http.Status.to_int reply.status) elapsed_ms;
+    log_request
+      ~meth:(Http.Request.meth request)
+      ~path
+      ~status:(Http.Status.to_int reply.status)
+      ~elapsed_ms;
     match reply.stream with
     | Some source ->
-        Cohttp_eio.Server.respond
-          ~status:reply.status
+        Cohttp_eio.Server.respond ~status:reply.status
           ~headers:(Http.Header.of_list reply.headers)
           ~body:source ()
     | None ->
-        Cohttp_eio.Server.respond_string
-          ~status:reply.status
+        Cohttp_eio.Server.respond_string ~status:reply.status
           ~headers:(Http.Header.of_list reply.headers)
           ~body:reply.body ()
   in
@@ -1026,9 +1109,7 @@ let parse_listen_address address =
 
 let run ?stop ?(on_error = fun _ -> ()) ~sw ~net t =
   let addr =
-    `Tcp
-      ( parse_listen_address t.config.listen_address,
-        t.config.listen_port )
+    `Tcp (parse_listen_address t.config.listen_address, t.config.listen_port)
   in
   let socket = Eio.Net.listen ~sw ~reuse_addr:true ~backlog:128 net addr in
   Cohttp_eio.Server.run ?stop ~on_error socket (make_server t);

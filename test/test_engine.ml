@@ -226,7 +226,13 @@ let test_durability_helpers () =
   let hash = Crypto.blake2b_256 "manifest" in
   let manifest_name =
     Naming.encode
-      { Naming.kind = Naming.Manifest; hash; sequence = 0; codec = "j"; flags = 0 }
+      {
+        Naming.kind = Naming.Manifest;
+        hash;
+        sequence = 0;
+        codec = "j";
+        flags = 0;
+      }
   in
   (match Naming.decode manifest_name with
   | Some decoded ->
@@ -242,7 +248,8 @@ let test_durability_helpers () =
   in
   (match Crypto.parse_header sealed.container with
   | Ok header ->
-      check "parse header version" (header.Crypto.version = Crypto.format_version)
+      check "parse header version"
+        (header.Crypto.version = Crypto.format_version)
         "version";
       check "parse header codec" (header.codec = Codec.Zstd) "codec";
       check "parse header flags" (header.flags = 3) "flags";
@@ -302,14 +309,14 @@ let test_durability_helpers () =
     }
   in
   let encoded = Manifest.encode manifest in
-  (match Manifest.of_json encoded with
+  match Manifest.of_json encoded with
   | Ok decoded ->
       check_equal "manifest object id" decoded.object_info.id "obj-1";
       check "manifest chunks" (List.length decoded.chunks = 1) "chunk count";
       check "manifest optional fields omitted"
         ((List.hd decoded.chunks).plaintext_size = None)
         "optional field should be omitted"
-  | Error e -> fail "manifest roundtrip" e)
+  | Error e -> fail "manifest roundtrip" e
 
 let test_roundtrips () =
   with_store "roundtrips" (fun _dir _config store ->
@@ -834,6 +841,143 @@ let test_cli () =
       if code <> 0 then fail_out (code, out, err);
       check "cli fsck clean" (String.contains out 'c') ("fsck output: " ^ out))
 
+let contains s sub =
+  let n = String.length s and m = String.length sub in
+  let rec at i = i + m <= n && (String.sub s i m = sub || at (i + 1)) in
+  at 0
+
+let test_cli_hardening () =
+  let cli =
+    if Array.length Sys.argv > 1 then Sys.argv.(1) else "../bin/discstore.exe"
+  in
+  let dir = make_temp_dir "cli-hardening" in
+  Fun.protect
+    ~finally:(fun () -> remove_tree dir)
+    (fun () ->
+      let data_dir = Filename.concat dir "data" in
+      let config_path = Filename.concat dir "config.json" in
+      let oc = open_out config_path in
+      output_string oc
+        (Yojson.Basic.to_string
+           (`Assoc
+              [
+                ("data_dir", `String data_dir);
+                ("thumbnails_enabled", `Bool false);
+                ("maintenance_scrub_interval", `Int 3600);
+                ("maintenance_gc_interval", `Int 3600);
+              ]));
+      close_out oc;
+      let source = Filename.concat dir "input.bin" in
+      let oc = open_out_bin source in
+      output_string oc (pseudo_random_bytes 50_000);
+      close_out oc;
+      let ok label (code, out, err) =
+        if code <> 0 then
+          fail label (Printf.sprintf "exit=%d stdout=%s stderr=%s" code out err);
+        out
+      in
+      ignore
+        (ok "volume add"
+           (run_cli cli config_path
+              [ "volume"; "add"; "vol-h"; "--guild"; "g1" ]));
+      ignore (ok "put" (run_cli cli config_path [ "put"; source ]));
+      let catalog_used () =
+        let store =
+          Store.Local.create
+            (Config.default ~data_dir ~master_key:(master_key ()) ())
+        in
+        Fun.protect
+          ~finally:(fun () -> Store.Local.close store)
+          (fun () ->
+            let volume =
+              List.find
+                (fun (v : Catalog.volume) -> v.id = "vol-h")
+                (Store.Local.volumes store)
+            in
+            volume.used_bytes)
+      in
+      let used = catalog_used () in
+      check "usage nonzero" (used > 0) "used_bytes";
+      let out = ok "usage" (run_cli cli config_path [ "usage" ]) in
+      check "usage volume line"
+        (contains out (Printf.sprintf "vol-h\tg1\t-\t%d\thealthy" used))
+        out;
+      check "usage guild line" (contains out (Printf.sprintf "g1\t%d" used)) out;
+      check "usage total"
+        (contains out (Printf.sprintf "total_used_bytes\t%d" used))
+        out;
+      let out = ok "volume ls" (run_cli cli config_path [ "volume"; "ls" ]) in
+      check "volume ls healthy" (contains out "\thealthy") out;
+      let store =
+        Store.Local.create
+          (Config.default ~data_dir ~master_key:(master_key ()) ())
+      in
+      Catalog.set_volume_health
+        (Store.Local.catalog store)
+        ~id:"vol-h" ~health:"unhealthy";
+      Store.Local.close store;
+      let out = ok "volume ls" (run_cli cli config_path [ "volume"; "ls" ]) in
+      check "volume ls unhealthy" (contains out "\tunhealthy") out;
+      let code, out, err = run_cli cli config_path [ "maintain" ] in
+      ignore (ok "maintain" (code, out, err));
+      check "maintain ran scrub" (contains out "scrub\tok") out;
+      check "maintain ran gc" (contains out "gc\tok") out;
+      check "maintain skipped thumbs" (not (contains out "thumbs")) out;
+      check "maintain logs json"
+        (String.split_on_char '\n' err
+        |> List.exists (fun line ->
+            match Yojson.Basic.from_string line with
+            | `Assoc fields ->
+                List.assoc_opt "event" fields = Some (`String "maintenance_run")
+                && List.assoc_opt "task" fields = Some (`String "scrub")
+            | _ -> false
+            | exception _ -> false))
+        err;
+      check "maintain state saved"
+        (Sys.file_exists (Filename.concat data_dir "maintenance.json"))
+        "state file";
+      let out = ok "maintain again" (run_cli cli config_path [ "maintain" ]) in
+      check "maintain nothing due" (contains out "nothing due") out;
+      let out =
+        ok "maintain task"
+          (run_cli cli config_path [ "maintain"; "--task"; "gc" ])
+      in
+      check "maintain named task"
+        (contains out "gc\tok" && not (contains out "scrub"))
+        out;
+      let out =
+        ok "maintain all" (run_cli cli config_path [ "maintain"; "--all" ])
+      in
+      check "maintain all thumbs skipped" (contains out "thumbs\tskipped") out;
+      let code, _, _ =
+        run_cli cli config_path [ "maintain"; "--task"; "nope" ]
+      in
+      check "maintain rejects unknown task" (code = 2) (string_of_int code))
+
+let test_maintenance_schedule () =
+  let config = Config.default ~data_dir:"/nonexistent" () in
+  check "maintenance off by default"
+    (Maintenance.next_due config [] ~now:100.0 = None
+    && Maintenance.due config [] ~now:100.0 = [])
+    "defaults must disable maintenance";
+  let config =
+    {
+      config with
+      maintenance_scrub_interval = 60.0;
+      maintenance_gc_interval = 10.0;
+    }
+  in
+  let state = [ (Maintenance.Scrub, 50.0); (Maintenance.Gc, 105.0) ] in
+  check "maintenance due scrub only"
+    (Maintenance.due config state ~now:110.0 = [ Maintenance.Scrub ])
+    "due";
+  check "maintenance next due"
+    (Maintenance.next_due config
+       [ (Maintenance.Scrub, 100.0); (Maintenance.Gc, 100.0) ]
+       ~now:104.0
+    = Some 6.0)
+    "next_due"
+
 let test_reopen_catalog () =
   let dir = make_temp_dir "reopen" in
   Fun.protect
@@ -880,6 +1024,8 @@ let () =
   run "restore and usage" test_restore_and_usage;
   run "reopen catalog" test_reopen_catalog;
   run "cli" test_cli;
+  run "cli hardening" test_cli_hardening;
+  run "maintenance schedule" test_maintenance_schedule;
   if !failures = [] then Printf.printf "all %d tests passed\n" !tests_run
   else begin
     List.rev !failures |> List.iter (fun f -> Printf.eprintf "FAIL: %s\n" f);

@@ -2,17 +2,24 @@ open Discstore
 open Accounts
 
 let stylesheet =
-  "body { background: #fff; color: #000; font-family: Georgia, \"Times New Roman\", serif; margin: 1em; line-height: 1.4; }\n\
+  "body { background: #fff; color: #000; font-family: Georgia, \"Times New \
+   Roman\", serif; margin: 1em; line-height: 1.4; }\n\
    h1 { font-size: 1.6em; }\n\
    table { border-collapse: collapse; }\n\
-   th, td { text-align: left; padding: 0.2em 1em 0.2em 0; border-bottom: 1px solid #ccc; }\n\
+   th, td { text-align: left; padding: 0.2em 1em 0.2em 0; border-bottom: 1px \
+   solid #ccc; }\n\
    pre { white-space: pre-wrap; word-wrap: break-word; }\n\
    img.thumb { max-width: 48px; max-height: 48px; vertical-align: middle; }\n\
    form.inline { display: inline; }\n"
 
 let reply ?(status = `OK) ?(headers = []) ~content_type body :
     Web_response.reply =
-  { status; headers = ("Content-Type", content_type) :: headers; body; stream = None }
+  {
+    status;
+    headers = ("Content-Type", content_type) :: headers;
+    body;
+    stream = None;
+  }
 
 let html_reply ?status ?headers body =
   reply ?status ?headers ~content_type:"text/html; charset=utf-8" body
@@ -21,7 +28,9 @@ let redirect ?(cookie = None) location : Web_response.reply =
   let headers =
     ("Location", location)
     ::
-    (match cookie with None -> [] | Some value -> [ ("Set-Cookie", value) ])
+    (match cookie with
+    | None -> []
+    | Some value -> [ ("Set-Cookie", value) ])
   in
   { status = `See_other; headers; body = ""; stream = None }
 
@@ -106,12 +115,12 @@ let parse_resource request =
       String.split_on_char '&' query
       |> List.filter (fun s -> s <> "")
       |> List.map (fun pair ->
-             match String.index_opt pair '=' with
-             | Some i ->
-                 ( url_decode ~plus:true (String.sub pair 0 i),
-                   url_decode ~plus:true
-                     (String.sub pair (i + 1) (String.length pair - i - 1)) )
-             | None -> (url_decode ~plus:true pair, ""))
+          match String.index_opt pair '=' with
+          | Some i ->
+              ( url_decode ~plus:true (String.sub pair 0 i),
+                url_decode ~plus:true
+                  (String.sub pair (i + 1) (String.length pair - i - 1)) )
+          | None -> (url_decode ~plus:true pair, ""))
   in
   (path, segments, params)
 
@@ -136,10 +145,8 @@ let split_substring ~sep s =
   let sep_len = String.length sep in
   let rec loop start acc =
     match find_substring s sep start with
-    | None ->
-        List.rev (String.sub s start (String.length s - start) :: acc)
-    | Some i ->
-        loop (i + sep_len) (String.sub s start (i - start) :: acc)
+    | None -> List.rev (String.sub s start (String.length s - start) :: acc)
+    | Some i -> loop (i + sep_len) (String.sub s start (i - start) :: acc)
   in
   if sep = "" then [ s ] else loop 0 []
 
@@ -155,19 +162,19 @@ let strip_quotes s =
 let form_value data name =
   String.split_on_char '&' data
   |> List.find_map (fun pair ->
-         match String.index_opt pair '=' with
-         | Some i when String.sub pair 0 i = name ->
-             Some
-               (url_decode ~plus:true
-                  (String.sub pair (i + 1) (String.length pair - i - 1)))
-         | None when pair = name -> Some ""
-         | _ -> None)
+      match String.index_opt pair '=' with
+      | Some i when String.sub pair 0 i = name ->
+          Some
+            (url_decode ~plus:true
+               (String.sub pair (i + 1) (String.length pair - i - 1)))
+      | None when pair = name -> Some ""
+      | _ -> None)
 
 let read_body ?(max_bytes = 64 * 1024) request body =
   try
     match Http.Request.content_length request with
     | Some expected when expected > max_bytes -> Error "request body too large"
-    | _ ->
+    | _ -> (
         let reader = Eio.Buf_read.of_flow ~max_size:(max_bytes + 1) body in
         let data = Eio.Buf_read.take_all reader in
         if String.length data > max_bytes then Error "request body too large"
@@ -175,7 +182,7 @@ let read_body ?(max_bytes = 64 * 1024) request body =
           match Http.Request.content_length request with
           | Some expected when expected <> String.length data ->
               Error "incomplete request body"
-          | _ -> Ok data
+          | _ -> Ok data)
   with
   | Eio.Buf_read.Buffer_limit_exceeded -> Error "request body too large"
   | _ -> Error "failed to read request body"
@@ -183,12 +190,12 @@ let read_body ?(max_bytes = 64 * 1024) request body =
 let find_boundary content_type =
   String.split_on_char ';' content_type
   |> List.find_map (fun part ->
-         let part = String.trim part in
-         let lower = String.lowercase_ascii part in
-         if starts_with ~prefix:"boundary=" lower then
-           let value = String.sub part 9 (String.length part - 9) in
-           Some (strip_quotes (String.trim value))
-         else None)
+      let part = String.trim part in
+      let lower = String.lowercase_ascii part in
+      if starts_with ~prefix:"boundary=" lower then
+        let value = String.sub part 9 (String.length part - 9) in
+        Some (strip_quotes (String.trim value))
+      else None)
 
 let parse_disposition value =
   let parts = String.split_on_char ';' value in
@@ -198,8 +205,8 @@ let parse_disposition value =
         let part = String.trim part in
         match String.index_opt part '=' with
         | Some i
-          when String.lowercase_ascii (String.trim (String.sub part 0 i))
-               = name ->
+          when String.lowercase_ascii (String.trim (String.sub part 0 i)) = name
+          ->
             Some
               (strip_quotes
                  (String.trim
@@ -217,7 +224,7 @@ let basename name =
 let parse_multipart content_type body =
   match find_boundary content_type with
   | None -> Error "multipart boundary missing"
-  | Some boundary ->
+  | Some boundary -> (
       let delimiter = "--" ^ boundary in
       let parts = split_substring ~sep:delimiter body in
       let parsed =
@@ -245,22 +252,22 @@ let parse_multipart content_type body =
                   let disposition =
                     String.split_on_char '\n' headers
                     |> List.find_map (fun line ->
-                           let line =
-                             let line =
-                               if ends_with ~suffix:"\r" line then
-                                 String.sub line 0 (String.length line - 1)
-                               else line
-                             in
-                             String.trim line
-                           in
-                           if
-                             starts_with ~prefix:"content-disposition:"
-                               (String.lowercase_ascii line)
-                           then
-                             Some
-                               (String.trim
-                                  (String.sub line 20 (String.length line - 20)))
-                           else None)
+                        let line =
+                          let line =
+                            if ends_with ~suffix:"\r" line then
+                              String.sub line 0 (String.length line - 1)
+                            else line
+                          in
+                          String.trim line
+                        in
+                        if
+                          starts_with ~prefix:"content-disposition:"
+                            (String.lowercase_ascii line)
+                        then
+                          Some
+                            (String.trim
+                               (String.sub line 20 (String.length line - 20)))
+                        else None)
                   in
                   Option.map
                     (fun disposition ->
@@ -276,7 +283,7 @@ let parse_multipart content_type body =
             parsed
         with
         | Some part -> Some part
-        | None -> (match parsed with p :: _ -> Some p | [] -> None)
+        | None -> ( match parsed with p :: _ -> Some p | [] -> None)
       in
       match file_part with
       | None -> Error "multipart file part missing"
@@ -298,7 +305,7 @@ let parse_multipart content_type body =
                     | Some name when name <> "" && name <> "file" -> Some name
                     | _ -> None))
           in
-          Ok (name, content)
+          Ok (name, content))
 
 let format_time t =
   let tm = Unix.localtime t in
@@ -318,13 +325,24 @@ let page ?(user : Catalog.user option) ~title body =
     | Some user ->
         Printf.sprintf
           "<p>Logged in as %s. <form class=\"inline\" method=\"post\" \
-           action=\"/logout\"><button type=\"submit\">Log out</button></form></p>"
+           action=\"/logout\"><button type=\"submit\">Log \
+           out</button></form></p>"
           (escape_html user.username)
   in
   Printf.sprintf
-    "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>%s</title>\n\
-     <link rel=\"stylesheet\" href=\"/style.css\">\n</head>\n<body>\n\
-     <h1>discstore</h1>\n%s\n%s\n</body>\n</html>\n"
+    "<!DOCTYPE html>\n\
+     <html>\n\
+     <head>\n\
+     <meta charset=\"utf-8\">\n\
+     <title>%s</title>\n\
+     <link rel=\"stylesheet\" href=\"/style.css\">\n\
+     </head>\n\
+     <body>\n\
+     <h1>discstore</h1>\n\
+     %s\n\
+     %s\n\
+     </body>\n\
+     </html>\n"
     (escape_html title) navigation body
 
 let login_page ?error () =
@@ -336,12 +354,14 @@ let login_page ?error () =
   in
   page ~title:"Log in - discstore"
     (Printf.sprintf
-       "<h2>Log in</h2>\n%s<form method=\"post\" action=\"/login\">\n\
+       "<h2>Log in</h2>\n\
+        %s<form method=\"post\" action=\"/login\">\n\
         <p><label>Username <input type=\"text\" name=\"username\" \
         autocomplete=\"username\"></label></p>\n\
         <p><label>Password <input type=\"password\" name=\"password\" \
         autocomplete=\"current-password\"></label></p>\n\
-        <p><button type=\"submit\">Log in</button></p>\n</form>"
+        <p><button type=\"submit\">Log in</button></p>\n\
+        </form>"
        error_html)
 
 let list_page backend (principal : principal) params =
@@ -351,56 +371,60 @@ let list_page backend (principal : principal) params =
   let owner =
     if principal.user.role = "admin" then None else Some principal.user.id
   in
-  let objects =
-    Catalog.list_objects_page catalog ?owner ~limit ~offset ()
-  in
+  let objects = Catalog.list_objects_page catalog ?owner ~limit ~offset () in
   let total = Catalog.count_objects catalog ?owner () in
   let rows =
     objects
     |> List.map (fun (obj : Catalog.object_info) ->
-           let preview =
-             match obj.preview_ref with
-             | Some _ ->
-                 Printf.sprintf
-                   "<img class=\"thumb\" src=\"/objects/%s/thumb\" alt=\"%s\"> "
-                   (url_encode obj.id) (escape_html obj.name)
-             | None -> ""
-           in
-           Printf.sprintf
-             "<tr><td>%s<a href=\"/%s\">%s</a></td><td>%d bytes</td><td>%s</td><td>%s</td></tr>"
-             preview (url_encode obj.id) (escape_html obj.name) obj.size
-             (escape_html (Media.kind_label obj.name))
-             (format_time obj.created_at))
+        let preview =
+          match obj.preview_ref with
+          | Some _ ->
+              Printf.sprintf
+                "<img class=\"thumb\" src=\"/objects/%s/thumb\" alt=\"%s\"> "
+                (url_encode obj.id) (escape_html obj.name)
+          | None -> ""
+        in
+        Printf.sprintf
+          "<tr><td>%s<a href=\"/%s\">%s</a></td><td>%d \
+           bytes</td><td>%s</td><td>%s</td></tr>"
+          preview (url_encode obj.id) (escape_html obj.name) obj.size
+          (escape_html (Media.kind_label obj.name))
+          (format_time obj.created_at))
     |> String.concat "\n"
   in
   let table =
     if objects = [] then "<p>No objects.</p>"
     else
       Printf.sprintf
-        "<table>\n<thead><tr><th>Name</th><th>Size</th><th>Type</th><th>Date</th></tr></thead>\n\
-         <tbody>\n%s\n</tbody>\n</table>"
+        "<table>\n\
+         <thead><tr><th>Name</th><th>Size</th><th>Type</th><th>Date</th></tr></thead>\n\
+         <tbody>\n\
+         %s\n\
+         </tbody>\n\
+         </table>"
         rows
   in
   let nav_links =
     let previous =
       if offset > 0 then
         let prev_offset = max 0 (offset - limit) in
-        [ Printf.sprintf
-            "<a href=\"/?limit=%d&amp;offset=%d\">Previous</a>" limit
-            prev_offset ]
+        [
+          Printf.sprintf "<a href=\"/?limit=%d&amp;offset=%d\">Previous</a>"
+            limit prev_offset;
+        ]
       else []
     in
     let next =
       if offset + List.length objects < total then
-        [ Printf.sprintf
-            "<a href=\"/?limit=%d&amp;offset=%d\">Next</a>" limit
-            (offset + limit) ]
+        [
+          Printf.sprintf "<a href=\"/?limit=%d&amp;offset=%d\">Next</a>" limit
+            (offset + limit);
+        ]
       else []
     in
     match previous @ next with
     | [] -> ""
-    | links ->
-        Printf.sprintf "<p>%s</p>\n" (String.concat " | " links)
+    | links -> Printf.sprintf "<p>%s</p>\n" (String.concat " | " links)
   in
   let count =
     if total = 0 then "0 objects"
@@ -412,14 +436,67 @@ let list_page backend (principal : principal) params =
   let upload_form =
     "<h2>Upload</h2>\n\
      <form method=\"post\" action=\"/upload\" enctype=\"multipart/form-data\">\n\
-     <p><input type=\"file\" name=\"file\"> <button type=\"submit\">Upload</button></p>\n\
+     <p><input type=\"file\" name=\"file\"> <button \
+     type=\"submit\">Upload</button></p>\n\
      </form>"
+  in
+  let admin_link =
+    if principal.user.role = "admin" then
+      "\n<p><a href=\"/admin\">Usage and volumes</a></p>"
+    else ""
   in
   html_reply
     (page ~user:principal.user ~title:"Objects - discstore"
+       (Printf.sprintf "<p>%s</p>\n%s\n%s\n%s%s" count table nav_links
+          upload_form admin_link))
+
+let admin_page backend (principal : principal) =
+  let usage = Usage.compute (Backend.catalog backend) in
+  let volume_rows =
+    usage.volumes
+    |> List.map (fun (volume : Catalog.volume) ->
+        let health =
+          if volume.health = "healthy" then "healthy"
+          else Printf.sprintf "<strong>%s</strong>" (escape_html volume.health)
+        in
+        Printf.sprintf
+          "<tr><td>%s</td><td>%s</td><td>%s</td><td>%d \
+           bytes</td><td>%s</td></tr>"
+          (escape_html volume.id)
+          (escape_html (Usage.display_id volume.guild_id))
+          (escape_html (Usage.display_id volume.channel_id))
+          volume.used_bytes health)
+    |> String.concat "\n"
+  in
+  let guild_rows =
+    usage.guilds
+    |> List.map (fun (guild, used) ->
+        Printf.sprintf "<tr><td>%s</td><td>%d bytes</td></tr>"
+          (escape_html (Usage.display_id guild))
+          used)
+    |> String.concat "\n"
+  in
+  html_reply
+    (page ~user:principal.user ~title:"Admin - discstore"
        (Printf.sprintf
-          "<p>%s</p>\n%s\n%s\n%s"
-          count table nav_links upload_form))
+          "<p><a href=\"/\">Objects</a></p>\n\
+           <h2>Volumes</h2>\n\
+           <p>%d unhealthy</p>\n\
+           <table>\n\
+           <thead><tr><th>Volume</th><th>Guild</th><th>Channel</th><th>Used</th><th>Health</th></tr></thead>\n\
+           <tbody>\n\
+           %s\n\
+           </tbody>\n\
+           </table>\n\
+           <h2>Guilds</h2>\n\
+           <table>\n\
+           <thead><tr><th>Guild</th><th>Used</th></tr></thead>\n\
+           <tbody>\n\
+           %s\n\
+           </tbody>\n\
+           </table>\n\
+           <p>Total: %d bytes</p>"
+          usage.unhealthy volume_rows guild_rows usage.total_used_bytes))
 
 let object_page backend (principal : principal) id =
   let catalog = Backend.catalog backend in
@@ -464,8 +541,7 @@ let object_page backend (principal : principal) id =
             in
             let truncated =
               if obj.size > preview_length then
-                Printf.sprintf
-                  "<p>Showing the first %d of %d bytes.</p>"
+                Printf.sprintf "<p>Showing the first %d of %d bytes.</p>"
                   preview_length obj.size
               else ""
             in
@@ -488,9 +564,10 @@ let object_page backend (principal : principal) id =
       let delete_form =
         Printf.sprintf
           "<h2>Delete</h2>\n\
-           <form method=\"post\" action=\"/%s/delete\" \
-           onsubmit=\"return confirm('Delete this object?');\">\n\
-           <button type=\"submit\">Delete</button>\n</form>"
+           <form method=\"post\" action=\"/%s/delete\" onsubmit=\"return \
+           confirm('Delete this object?');\">\n\
+           <button type=\"submit\">Delete</button>\n\
+           </form>"
           (url_encode obj.id)
       in
       html_reply
@@ -520,10 +597,10 @@ let login_form ~config ~backend request body =
           html_reply ~status:`Unauthorized
             (login_page ~error:"Invalid username or password." ())
       | Some (token, _session, _user) ->
-          let max_age = max 0 (int_of_float config.Config.session_ttl_seconds) in
-          let cookie =
-            Accounts.create_session_cookie ~config ~max_age token
+          let max_age =
+            max 0 (int_of_float config.Config.session_ttl_seconds)
           in
+          let cookie = Accounts.create_session_cookie ~config ~max_age token in
           redirect ~cookie:(Some cookie) "/")
 
 let logout_form ~config ~backend request =
@@ -565,32 +642,31 @@ let upload_form ~config ~backend (principal : principal) request body =
             html_reply ~status:`Bad_request
               (page ~user:principal.user ~title:"Upload - discstore"
                  "<p>No file was selected.</p>")
-        | Ok (Some name, content) ->
+        | Ok (Some name, content) -> (
             if String.trim name = "" then
               html_reply ~status:`Bad_request
                 (page ~user:principal.user ~title:"Upload - discstore"
                    "<p>File name is empty.</p>")
             else
-              (try
-                 let obj = Backend.put backend ~name content in
-                 ignore
-                   (Catalog.set_object_owner (Backend.catalog backend)
-                      ~id:obj.id ~owner:principal.user.id);
-                 redirect ("/" ^ url_encode obj.id)
-               with Store.Error message ->
-                 let status =
-                   if
-                     String.length message >= 17
-                     && String.lowercase_ascii
-                          (String.sub message 0 17)
-                        = "object exceeds ma"
-                   then `Request_entity_too_large
-                   else `Internal_server_error
-                 in
-                 html_reply ~status
-                   (page ~user:principal.user ~title:"Upload - discstore"
-                      (Printf.sprintf "<p>Upload failed: %s</p>"
-                         (escape_html message)))))
+              try
+                let obj = Backend.put backend ~name content in
+                ignore
+                  (Catalog.set_object_owner (Backend.catalog backend) ~id:obj.id
+                     ~owner:principal.user.id);
+                redirect ("/" ^ url_encode obj.id)
+              with Store.Error message ->
+                let status =
+                  if
+                    String.length message >= 17
+                    && String.lowercase_ascii (String.sub message 0 17)
+                       = "object exceeds ma"
+                  then `Request_entity_too_large
+                  else `Internal_server_error
+                in
+                html_reply ~status
+                  (page ~user:principal.user ~title:"Upload - discstore"
+                     (Printf.sprintf "<p>Upload failed: %s</p>"
+                        (escape_html message)))))
 
 let delete_form backend (principal : principal) id =
   let catalog = Backend.catalog backend in
@@ -646,6 +722,13 @@ let handle ~config ~backend request body : Web_response.reply =
   | (`GET | `HEAD), [ id; "content" ] ->
       require_principal (fun principal ->
           Content.download backend principal request id)
+  | `GET, [ "admin" ] ->
+      require_principal (fun principal ->
+          if principal.user.role = "admin" then admin_page backend principal
+          else
+            html_reply ~status:`Forbidden
+              (page ~user:principal.user ~title:"Forbidden - discstore"
+                 "<p>Admin required.</p>"))
   | `GET, [ id ] ->
       require_principal (fun principal -> object_page backend principal id)
   | _ ->
