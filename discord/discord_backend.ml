@@ -167,7 +167,8 @@ let mark_unhealthy t ~status =
   t.healthy <- false;
   let reason = Printf.sprintf "HTTP %d" status in
   t.unhealthy_reason <- Some reason;
-  Discstore.Metrics.incr ~labels:[ ("status", string_of_int status) ]
+  Discstore.Metrics.incr
+    ~labels:[ ("status", string_of_int status) ]
     ~help:"Discord rejections that marked the backend unhealthy"
     "discstore_discord_unauthorized_total";
   Discstore.Log.error "volume_unhealthy"
@@ -276,16 +277,15 @@ let make_base ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
 
 let create ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
     ?channel_id ?channels ?resolve_channel ?batch_size
-    ?max_in_flight_per_channel ?max_global_in_flight ?global_rps
-    ?max_attempts ?max_rate_attempts ?backoff_base ?backoff_max ?jitter
-    ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ~sw ~net ~clock
-    ~token () =
+    ?max_in_flight_per_channel ?max_global_in_flight ?global_rps ?max_attempts
+    ?max_rate_attempts ?backoff_base ?backoff_max ?jitter ?url_refresh_margin
+    ?max_file_bytes ?catalog ?volume_id ~sw ~net ~clock ~token () =
   let t =
     make_base ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
       ?channel_id ?channels ?resolve_channel ?batch_size
-      ?max_in_flight_per_channel ?max_global_in_flight ?global_rps
-      ?max_attempts ?max_rate_attempts ?backoff_base ?backoff_max ?jitter
-      ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ()
+      ?max_in_flight_per_channel ?max_global_in_flight ?global_rps ?max_attempts
+      ?max_rate_attempts ?backoff_base ?backoff_max ?jitter ?url_refresh_margin
+      ?max_file_bytes ?catalog ?volume_id ()
   in
   let runtime = build_runtime t ~sw ~net ~clock ~token () in
   { t with runtime = Some runtime }
@@ -298,10 +298,9 @@ let strip_token = function
 
 let create_from_env ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
     ?channel_id ?channels ?resolve_channel ?batch_size
-    ?max_in_flight_per_channel ?max_global_in_flight ?global_rps
-    ?max_attempts ?max_rate_attempts ?backoff_base ?backoff_max ?jitter
-    ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ~sw ~net ~clock ()
-    =
+    ?max_in_flight_per_channel ?max_global_in_flight ?global_rps ?max_attempts
+    ?max_rate_attempts ?backoff_base ?backoff_max ?jitter ?url_refresh_margin
+    ?max_file_bytes ?catalog ?volume_id ~sw ~net ~clock () =
   match strip_token (Sys.getenv_opt "DISCORD_TOKEN") with
   | None -> invalid_arg "DISCORD_TOKEN is not set"
   | Some token ->
@@ -309,8 +308,8 @@ let create_from_env ?endpoint ?timeout ?pooling ?max_connections ?idle_timeout
         ?channel_id ?channels ?resolve_channel ?batch_size
         ?max_in_flight_per_channel ?max_global_in_flight ?global_rps
         ?max_attempts ?max_rate_attempts ?backoff_base ?backoff_max ?jitter
-        ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ~sw ~net
-        ~clock ~token ()
+        ?url_refresh_margin ?max_file_bytes ?catalog ?volume_id ~sw ~net ~clock
+        ~token ()
 
 let with_runtime t f =
   match t.runtime with
@@ -352,11 +351,13 @@ let record_retry error =
     | Server_error _ -> "server_error"
     | _ -> "other"
   in
-  Discstore.Metrics.incr ~labels:[ ("reason", reason) ]
+  Discstore.Metrics.incr
+    ~labels:[ ("reason", reason) ]
     ~help:"Discord requests retried after a transient error"
     "discstore_discord_retries_total"
 
-let call_once t runtime ~channel_id ~meth ~path f =
+let call_once ?(mark_unhealthy_on_auth = true) t runtime ~channel_id ~meth ~path
+    f =
   if not t.healthy then
     Error
       (Unhealthy
@@ -373,7 +374,7 @@ let call_once t runtime ~channel_id ~meth ~path f =
             let error = classify_rest_error error in
             match error with
             | Unauthorized { status } ->
-                mark_unhealthy t ~status;
+                if mark_unhealthy_on_auth then mark_unhealthy t ~status;
                 Error error
             | _ -> Error error))
 
@@ -510,7 +511,7 @@ let locations_of_message t ~channel_id ~items message =
       Url_cache.put_message t.cache ~channel_id ~message_id entries;
       Ok locations
 
-let rec upload_items t runtime items =
+let rec upload_items ?channel_id:fixed_channel_id t runtime items =
   let check_quarantine () =
     List.find_map
       (fun (name, _) ->
@@ -521,12 +522,13 @@ let rec upload_items t runtime items =
   in
   match check_quarantine () with
   | Some (name, reason) -> Error (Quarantined { name; reason })
-  | None ->
+  | None -> (
       let path_for channel_id = "/channels/" ^ channel_id ^ "/messages" in
       let select_upload_channel () =
-        match t.resolve_channel with
-        | Some resolve -> resolve ()
-        | None ->
+        match (fixed_channel_id, t.resolve_channel) with
+        | Some channel_id, _ -> Ok channel_id
+        | None, Some resolve -> resolve ()
+        | None, None ->
             Ok
               (Rate_scheduler.select_channel runtime.scheduler
                  ~meth:Discord.Rest.Post ~path_for)
@@ -537,7 +539,9 @@ let rec upload_items t runtime items =
         let rec loop acc = function
           | [] -> Ok (List.concat (List.rev acc))
           | group :: rest -> (
-              match upload_items t runtime group with
+              match
+                upload_items ?channel_id:fixed_channel_id t runtime group
+              with
               | Ok locations -> loop (locations :: acc) rest
               | Error error -> Error error)
         in
@@ -552,8 +556,8 @@ let rec upload_items t runtime items =
         let channel = Discord.Channel.create channel_id in
         let path = path_for channel_id in
         match
-          call_once t runtime ~channel_id ~meth:Discord.Rest.Post ~path
-            (fun () ->
+          call_once ~mark_unhealthy_on_auth:(fixed_channel_id = None) t runtime
+            ~channel_id ~meth:Discord.Rest.Post ~path (fun () ->
               Discord.Message.send_files runtime.rest channel ~nonce uploads)
         with
         | Ok message -> (
@@ -613,7 +617,7 @@ let rec upload_items t runtime items =
       match select_upload_channel () with
       | Error error -> Error error
       | Ok channel_id ->
-          attempt ~channel_id ~attempts:1 ~rate_attempts:0 ~shrinks:0 ()
+          attempt ~channel_id ~attempts:1 ~rate_attempts:0 ~shrinks:0 ())
 
 let put_result t ~name ~data =
   if name = "" || String.contains name '/' then
@@ -635,6 +639,18 @@ let put t ~name ~data =
   match put_result t ~name ~data with
   | Ok location -> Ok location
   | Error error -> Error (error_to_string error)
+
+let put_to_channel_result t ~channel_id ~name ~data =
+  if name = "" || String.contains name '/' then
+    Error (Protocol "invalid blob name")
+  else if String.contains name '\r' || String.contains name '\n' then
+    Error (Protocol "invalid blob name")
+  else
+    with_runtime t (fun runtime ->
+        match upload_items ~channel_id t runtime [ (name, data) ] with
+        | Ok [ location ] -> Ok location
+        | Ok _ -> Error (Protocol "single upload returned wrong location count")
+        | Error error -> Error error)
 
 let create_batch t =
   { size_limit = t.batch_size; pending = []; completed = []; results = None }
@@ -697,7 +713,7 @@ let put_batch t items =
 
 let parse_timestamp = function
   | None -> None
-  | Some value ->
+  | Some value -> (
       let value = String.trim value in
       if String.length value < 19 then None
       else
@@ -712,14 +728,16 @@ let parse_timestamp = function
             let y = if m <= 2 then y - 1 else y in
             let era = (if y >= 0 then y else y - 399) / 400 in
             let yoe = y - (era * 400) in
-            let mp = m + (if m > 2 then -3 else 9) in
+            let mp = m + if m > 2 then -3 else 9 in
             let doy = (((153 * mp) + 2) / 5) + d - 1 in
             let doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy in
             (era * 146097) + doe - 719468
           in
           let days = civil_days year month day in
-          Some (float_of_int (((days * 86400) + (hour * 3600) + (minute * 60) + second)))
-        with _ -> None
+          Some
+            (float_of_int
+               ((days * 86400) + (hour * 3600) + (minute * 60) + second))
+        with _ -> None)
 
 let list_messages_result t ~channel_id ?before ?after ?(limit = 100) () =
   let path = "/channels/" ^ channel_id ^ "/messages" in
@@ -740,15 +758,15 @@ let list_messages_result t ~channel_id ?before ?after ?(limit = 100) () =
                 let attachments =
                   Discord.Message.attachments message
                   |> List.filter_map (fun attachment ->
-                         match Discord.Attachment.id attachment with
-                         | None -> None
-                         | Some attachment_id ->
-                             Some
-                               {
-                                 Discstore.Remote.attachment_id;
-                                 filename = Discord.Attachment.name attachment;
-                                 size = Discord.Attachment.size attachment;
-                               })
+                      match Discord.Attachment.id attachment with
+                      | None -> None
+                      | Some attachment_id ->
+                          Some
+                            {
+                              Discstore.Remote.attachment_id;
+                              filename = Discord.Attachment.name attachment;
+                              size = Discord.Attachment.size attachment;
+                            })
                 in
                 {
                   Discstore.Remote.message_id;
