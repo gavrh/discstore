@@ -408,6 +408,34 @@ let handle_api fake info =
     String.split_on_char '/' path |> List.filter (fun segment -> segment <> "")
   in
   match (method_, segments) with
+  | "POST", [ "channels"; _; "messages" ]
+    when match info.nonce with
+         | Some nonce -> String.length nonce > 25
+         | None -> false ->
+      json_response 400
+        (`Assoc
+           [
+             ("message", `String "Invalid Form Body");
+             ("code", `Int 50035);
+             ( "errors",
+               `Assoc
+                 [
+                   ( "nonce",
+                     `Assoc
+                       [
+                         ( "_errors",
+                           `List
+                             [
+                               `Assoc
+                                 [
+                                   ("code", `String "NONCE_TYPE_TOO_LONG");
+                                   ( "message",
+                                     `String "Must be 25 or fewer in length." );
+                                 ];
+                             ] );
+                       ] );
+                 ] );
+           ])
   | "POST", [ "channels"; channel_id; "messages" ] -> (
       let existing =
         match fake.attachment_cap with

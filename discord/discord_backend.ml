@@ -533,7 +533,7 @@ let rec upload_items ?channel_id:fixed_channel_id t runtime items =
               (Rate_scheduler.select_channel runtime.scheduler
                  ~meth:Discord.Rest.Post ~path_for)
       in
-      let nonce = Discstore.Crypto.random_hex 16 in
+      let nonce = Discstore.Crypto.random_hex 12 in
       let split_and_upload () =
         let groups = split_items items in
         let rec loop acc = function
