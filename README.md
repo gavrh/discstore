@@ -2,6 +2,9 @@
 
 An OCaml service that stores arbitrary files as encrypted, deduplicated, chunked Discord message attachments. A local node keeps only a catalog (SQLite) and temporary or cache files; the object bytes live in Discord. Discord is treated as lossy, rate-limited storage, so the catalog is reconstructible from what Discord still holds and every byte served is verified before it reaches the client
 
+> [!IMPORTANT]
+> This project is an experimental proof of concept, not a supported or production-ready storage system. It is not affiliated with, endorsed by, or supported by Discord. It is unclear whether using Discord as a general-purpose file store complies with Discord's Terms of Service, Developer Terms, or Developer Policy, and sustained or heavy use may be considered abuse or excessive usage. Discord may delete content or suspend or terminate accounts or applications at any time, with no guarantee your data remains available. **Use at your own risk.**
+
 The project is split into:
 
 - `lib/`: the engine library (`discstore`): chunking, compression, encryption, catalog, packs, manifests, replication, scrub/repair/rebuild/GC, metrics and logging
