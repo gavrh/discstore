@@ -1,3 +1,5 @@
 (executable
  (name discstore)
+ (public_name discstore)
+ (package discstore-web)
  (libraries discstore discstore_discord eio_main))

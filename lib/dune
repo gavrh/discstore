@@ -1,3 +1,4 @@
 (library
  (name discstore)
+ (public_name discstore)
  (libraries sqlite3 zstd digestif cryptokit yojson unix))

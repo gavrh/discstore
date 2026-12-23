@@ -1,3 +1,5 @@
 (executable
  (name discstore_web)
+ (public_name discstore_web)
+ (package discstore-web)
  (libraries discstore discstore_web eio_main))

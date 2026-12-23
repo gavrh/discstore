@@ -1,5 +1,6 @@
 (library
  (name discstore_discord)
+ (public_name discstore-discord)
  (libraries
   discstore
   discord
